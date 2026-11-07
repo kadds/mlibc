@@ -1368,7 +1368,9 @@ extern "C" int naos_native_install_root_namespace() {
 			(void)_na_handle_close(namespace_root);
 		}
 		else if (attempt == 0) {
-			_s_log("init: root route service not ready\n");
+			char message[96]{};
+			snprintf(message, sizeof(message), "init: root route service not ready error=%d\n", error);
+			_s_log(message);
 		}
 
 		if (error != ENOENT && error != ENODEV && error != EAGAIN && error != EPIPE && error != EIO)
