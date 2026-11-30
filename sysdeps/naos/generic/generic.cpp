@@ -11,8 +11,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/fb.h>
 #include <limits.h>
+#include <linux/fb.h>
 #include <mlibc/all-sysdeps.hpp>
 #include <mlibc/allocator.hpp>
 #include <mlibc/debug.hpp>
@@ -27,9 +27,9 @@
 #include <naos/generated/system/Process.hpp>
 #include <naos/generated/system/Process_client.hpp>
 #include <naos/generated/system/ServiceDirectory_client.hpp>
+#include <naos/generated/system/Stream.hpp>
 #include <naos/generated/system/SystemStatus.hpp>
 #include <naos/generated/system/SystemStatus_client.hpp>
-#include <naos/generated/system/Stream.hpp>
 #include <naos/generated/system/TerminalJobControl_client.hpp>
 #include <naos/generated/system/TerminalManager.hpp>
 #include <naos/generated/system/TerminalManager_client.hpp>
@@ -41,16 +41,16 @@
 #include <naos/libnao.hpp>
 #include <naos/outcome.hpp>
 #include <naos/service_directory.hpp>
-#include <naos/system_status.h>
 #include <naos/syscall.h>
+#include <naos/system_status.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/uio.h>
-#include <sys/select.h>
 #include <sys/resource.h>
+#include <sys/select.h>
+#include <sys/uio.h>
 #include <termios.h>
 
 static_assert(sizeof(naos_tls_abi_v1_t) == 0x38);
@@ -457,31 +457,31 @@ int prepare_bulk_region(uint64_t length, na_resource_disposition_t &disposition,
 		thread_bulk_region.address = reinterpret_cast<uint8_t *>(frame.address);
 		thread_bulk_region.size = next;
 	}
-    if (prepared_bulk_view != NA_HANDLE_INVALID) {
-        (void)_na_handle_close(prepared_bulk_view);
-        prepared_bulk_view = NA_HANDLE_INVALID;
-    }
-    na_handle_t duplicate = NA_HANDLE_INVALID;
-    auto status = _na_handle_duplicate(thread_bulk_region.handle, 0, &duplicate);
-    if (status != NA_STATUS_OK)
-        return status_errno(status);
-    na_handle_restriction_t restriction{};
-    restriction.struct_size = sizeof(restriction);
-    restriction.flags = NA_RESTRICTION_RANGE;
-    restriction.view_offset = 0;
-    restriction.view_length = length;
-    na_handle_t view = NA_HANDLE_INVALID;
-    status = _na_handle_restrict(duplicate, &restriction, &view);
-    (void)_na_handle_close(duplicate);
-    if (status != NA_STATUS_OK)
-        return status_errno(status);
-    prepared_bulk_view = view;
-    disposition = {};
-    disposition.handle = view;
-    disposition.operation = NA_RESOURCE_DUPLICATE;
-    disposition.scope = NA_SCOPE_MEMORY_OBJECT;
-    window = length;
-    return 0;
+	if (prepared_bulk_view != NA_HANDLE_INVALID) {
+		(void)_na_handle_close(prepared_bulk_view);
+		prepared_bulk_view = NA_HANDLE_INVALID;
+	}
+	na_handle_t duplicate = NA_HANDLE_INVALID;
+	auto status = _na_handle_duplicate(thread_bulk_region.handle, 0, &duplicate);
+	if (status != NA_STATUS_OK)
+		return status_errno(status);
+	na_handle_restriction_t restriction{};
+	restriction.struct_size = sizeof(restriction);
+	restriction.flags = NA_RESTRICTION_RANGE;
+	restriction.view_offset = 0;
+	restriction.view_length = length;
+	na_handle_t view = NA_HANDLE_INVALID;
+	status = _na_handle_restrict(duplicate, &restriction, &view);
+	(void)_na_handle_close(duplicate);
+	if (status != NA_STATUS_OK)
+		return status_errno(status);
+	prepared_bulk_view = view;
+	disposition = {};
+	disposition.handle = view;
+	disposition.operation = NA_RESOURCE_DUPLICATE;
+	disposition.scope = NA_SCOPE_MEMORY_OBJECT;
+	window = length;
+	return 0;
 }
 
 template <typename Request>
@@ -820,11 +820,7 @@ int materialize_file(na_handle_t file, na_handle_t &memory_object) {
 	naos::system::File::stat_request request{};
 	call_result result{};
 	const int error = encoded_native_call(
-	    file,
-	    NA_METHOD_FILE_STAT,
-	    request,
-	    naos::system::File::encode_stat_request,
-	    result
+	    file, NA_METHOD_FILE_STAT, request, naos::system::File::encode_stat_request, result
 	);
 	if (error != 0) {
 		destroy_result(result);
@@ -1234,8 +1230,9 @@ int ensure_bootstrap() {
 	const bool early_service = frame.flags == NA_BOOTSTRAP_FLAG_EARLY_SERVICE;
 	if (frame.service_directory == NA_HANDLE_INVALID || frame.stdin_stream == NA_HANDLE_INVALID
 	    || frame.stdout_stream == NA_HANDLE_INVALID || frame.stderr_stream == NA_HANDLE_INVALID
-	    || (!early_service && (frame.root_directory == NA_HANDLE_INVALID
-	                           || frame.current_directory == NA_HANDLE_INVALID))) {
+	    || (!early_service
+	        && (frame.root_directory == NA_HANDLE_INVALID
+	            || frame.current_directory == NA_HANDLE_INVALID))) {
 		return EIO;
 	}
 	na_handle_t stdin_job_control = NA_HANDLE_INVALID;
@@ -1366,10 +1363,11 @@ extern "C" int naos_native_install_root_namespace() {
 			}
 			destroy_result(result);
 			(void)_na_handle_close(namespace_root);
-		}
-		else if (attempt == 0) {
+		} else if (attempt == 0) {
 			char message[96]{};
-			snprintf(message, sizeof(message), "init: root route service not ready error=%d\n", error);
+			snprintf(
+			    message, sizeof(message), "init: root route service not ready error=%d\n", error
+			);
 			_s_log(message);
 		}
 
@@ -3448,8 +3446,7 @@ extern "C" int naos_system_status_get(na_handle_t handle, na_system_status_t *st
 	naos::system::SystemStatus::SystemStatus value{};
 	naos::system::SystemStatus::get_response response{};
 	auto transport = make_transport();
-	const auto client =
-	    naos::system::SystemStatus::SystemStatusClient(transport.async(), handle);
+	const auto client = naos::system::SystemStatus::SystemStatusClient(transport.async(), handle);
 	const auto submit_status =
 	    client.submit_get(request, nullptr, 0, &invocation, wire, wire_capacity);
 	if (submit_status != NA_STATUS_OK)
@@ -3460,7 +3457,8 @@ extern "C" int naos_system_status_get(na_handle_t handle, na_system_status_t *st
 		_na_handle_close(invocation);
 		return error;
 	}
-	const auto take_status = client.take_get(invocation, response, wire, wire_capacity, nullptr, 0, result);
+	const auto take_status =
+	    client.take_get(invocation, response, wire, wire_capacity, nullptr, 0, result);
 	_na_handle_close(invocation);
 	if (take_status != NA_STATUS_OK)
 		return status_errno(take_status);
@@ -3512,11 +3510,12 @@ extern "C" void naos_system_process_list_close(na_system_process_list_t *list) {
 	list->count = 0;
 }
 
-extern "C" int naos_system_status_list_processes(na_handle_t handle, na_system_process_list_t *list) {
+extern "C" int
+naos_system_status_list_processes(na_handle_t handle, na_system_process_list_t *list) {
 	if (list == nullptr)
 		return EFAULT;
-	if (list->struct_size != sizeof(*list) || list->version != NA_SYSTEM_PROCESS_LIST_API_VERSION ||
-	    list->reserved0 != 0 || list->count != 0)
+	if (list->struct_size != sizeof(*list) || list->version != NA_SYSTEM_PROCESS_LIST_API_VERSION
+	    || list->reserved0 != 0 || list->count != 0)
 		return EINVAL;
 	for (std::uint32_t i = 0; i < NA_SYSTEM_PROCESS_LIST_CAPACITY; i++) {
 		if (list->entries[i].handle != NA_HANDLE_INVALID)
@@ -3548,19 +3547,31 @@ extern "C" int naos_system_status_list_processes(na_handle_t handle, na_system_p
 		_na_handle_close(invocation);
 		return error;
 	}
-	const auto take_status = client.take_list_processes(invocation, response, wire, wire_capacity, response_resources,
-	                                                     NA_SYSTEM_PROCESS_LIST_CAPACITY, result);
+	const auto take_status = client.take_list_processes(
+	    invocation,
+	    response,
+	    wire,
+	    wire_capacity,
+	    response_resources,
+	    NA_SYSTEM_PROCESS_LIST_CAPACITY,
+	    result
+	);
 	_na_handle_close(invocation);
 	if (take_status != NA_STATUS_OK)
 		return status_errno(take_status);
 	if ((error = result_errno(result)) != 0) {
-		for (std::uint64_t i = 0; i < result.actual_resources && i < NA_SYSTEM_PROCESS_LIST_CAPACITY; i++)
+		for (std::uint64_t i = 0;
+		     i < result.actual_resources && i < NA_SYSTEM_PROCESS_LIST_CAPACITY;
+		     i++)
 			if (response_resources[i] != NA_HANDLE_INVALID)
 				(void)_na_handle_close(response_resources[i]);
 		return error;
 	}
-	if (response.processes.count != result.actual_resources || response.processes.count > NA_SYSTEM_PROCESS_LIST_CAPACITY) {
-		for (std::uint64_t i = 0; i < result.actual_resources && i < NA_SYSTEM_PROCESS_LIST_CAPACITY; i++)
+	if (response.processes.count != result.actual_resources
+	    || response.processes.count > NA_SYSTEM_PROCESS_LIST_CAPACITY) {
+		for (std::uint64_t i = 0;
+		     i < result.actual_resources && i < NA_SYSTEM_PROCESS_LIST_CAPACITY;
+		     i++)
 			if (response_resources[i] != NA_HANDLE_INVALID)
 				(void)_na_handle_close(response_resources[i]);
 		return EPROTO;
@@ -3586,13 +3597,19 @@ extern "C" int naos_system_status_list_processes(na_handle_t handle, na_system_p
 	return 0;
 }
 
-extern "C" int naos_process_status_get(na_handle_t handle, na_process_status_t *status, na_handle_t name_buffer,
-                                        void *name_address, uint64_t name_buffer_size) {
+extern "C" int naos_process_status_get(
+    na_handle_t handle,
+    na_process_status_t *status,
+    na_handle_t name_buffer,
+    void *name_address,
+    uint64_t name_buffer_size
+) {
 	if (status == nullptr)
 		return EFAULT;
 	if (status->struct_size != sizeof(*status) || status->version != NA_PROCESS_STATUS_API_VERSION)
 		return EINVAL;
-	if (handle == NA_HANDLE_INVALID || name_buffer == NA_HANDLE_INVALID || name_address == nullptr || name_buffer_size == 0)
+	if (handle == NA_HANDLE_INVALID || name_buffer == NA_HANDLE_INVALID || name_address == nullptr
+	    || name_buffer_size == 0)
 		return EINVAL;
 	status->name = nullptr;
 
@@ -3613,7 +3630,8 @@ extern "C" int naos_process_status_get(na_handle_t handle, na_process_status_t *
 	disposition.scope = NA_SCOPE_MEMORY_OBJECT;
 	auto transport = make_transport();
 	const auto client = naos::system::Process::ProcessClient(transport.async(), handle);
-	const auto submit_status = client.submit_get_status(request, &disposition, 1, &invocation, wire, wire_capacity);
+	const auto submit_status =
+	    client.submit_get_status(request, &disposition, 1, &invocation, wire, wire_capacity);
 	if (submit_status != NA_STATUS_OK)
 		return status_errno(submit_status);
 
@@ -3622,7 +3640,8 @@ extern "C" int naos_process_status_get(na_handle_t handle, na_process_status_t *
 		_na_handle_close(invocation);
 		return error;
 	}
-	const auto take_status = client.take_get_status(invocation, response, wire, wire_capacity, nullptr, 0, result);
+	const auto take_status =
+	    client.take_get_status(invocation, response, wire, wire_capacity, nullptr, 0, result);
 	_na_handle_close(invocation);
 	if (take_status != NA_STATUS_OK)
 		return status_errno(take_status);
@@ -3656,15 +3675,20 @@ extern "C" int naos_process_status_get(na_handle_t handle, na_process_status_t *
 	status->system_time_us = value.system_time_us;
 	status->name_bytes = value.name_bytes;
 	status->name_required_bytes = value.name_required_bytes;
-	if (value.name_required_bytes > name_buffer_size || value.name_bytes > name_buffer_size ||
-	    value.name_bytes != value.name_required_bytes)
+	if (value.name_required_bytes > name_buffer_size || value.name_bytes > name_buffer_size
+	    || value.name_bytes != value.name_required_bytes)
 		return EOVERFLOW;
 	status->name = static_cast<const char *>(name_address);
 	return 0;
 }
 
-extern "C" int naos_process_command_line_get(na_handle_t process, na_handle_t buffer, uint64_t buffer_size,
-                                               uint64_t *actual_bytes, uint64_t *required_bytes) {
+extern "C" int naos_process_command_line_get(
+    na_handle_t process,
+    na_handle_t buffer,
+    uint64_t buffer_size,
+    uint64_t *actual_bytes,
+    uint64_t *required_bytes
+) {
 	if (actual_bytes == nullptr || required_bytes == nullptr)
 		return EFAULT;
 	*actual_bytes = 0;
@@ -3689,7 +3713,8 @@ extern "C" int naos_process_command_line_get(na_handle_t process, na_handle_t bu
 	disposition.scope = NA_SCOPE_MEMORY_OBJECT;
 	auto transport = make_transport();
 	const auto client = naos::system::Process::ProcessClient(transport.async(), process);
-	const auto submit_status = client.submit_get_command_line(request, &disposition, 1, &invocation, wire, wire_capacity);
+	const auto submit_status =
+	    client.submit_get_command_line(request, &disposition, 1, &invocation, wire, wire_capacity);
 	if (submit_status != NA_STATUS_OK)
 		return status_errno(submit_status);
 
@@ -3698,7 +3723,8 @@ extern "C" int naos_process_command_line_get(na_handle_t process, na_handle_t bu
 		_na_handle_close(invocation);
 		return error;
 	}
-	const auto take_status = client.take_get_command_line(invocation, response, wire, wire_capacity, nullptr, 0, result);
+	const auto take_status =
+	    client.take_get_command_line(invocation, response, wire, wire_capacity, nullptr, 0, result);
 	_na_handle_close(invocation);
 	if (take_status != NA_STATUS_OK)
 		return status_errno(take_status);
@@ -3709,20 +3735,26 @@ extern "C" int naos_process_command_line_get(na_handle_t process, na_handle_t bu
 
 	*actual_bytes = response.actual_bytes;
 	*required_bytes = response.required_bytes;
-	if (response.required_bytes > buffer_size || response.actual_bytes > buffer_size ||
-	    response.actual_bytes != response.required_bytes)
+	if (response.required_bytes > buffer_size || response.actual_bytes > buffer_size
+	    || response.actual_bytes != response.required_bytes)
 		return EOVERFLOW;
 	return 0;
 }
 
-extern "C" int naos_process_thread_list_get(na_handle_t process, na_handle_t name_buffer, void *name_address,
-                                               uint64_t name_buffer_size, na_process_thread_list_t *list) {
+extern "C" int naos_process_thread_list_get(
+    na_handle_t process,
+    na_handle_t name_buffer,
+    void *name_address,
+    uint64_t name_buffer_size,
+    na_process_thread_list_t *list
+) {
 	if (list == nullptr)
 		return EFAULT;
-	if (list->struct_size != sizeof(*list) || list->version != NA_PROCESS_THREAD_LIST_API_VERSION ||
-	    list->reserved0 != 0 || list->count != 0)
+	if (list->struct_size != sizeof(*list) || list->version != NA_PROCESS_THREAD_LIST_API_VERSION
+	    || list->reserved0 != 0 || list->count != 0)
 		return EINVAL;
-	if (process == NA_HANDLE_INVALID || name_buffer == NA_HANDLE_INVALID || name_address == nullptr || name_buffer_size == 0)
+	if (process == NA_HANDLE_INVALID || name_buffer == NA_HANDLE_INVALID || name_address == nullptr
+	    || name_buffer_size == 0)
 		return EBADF;
 
 	native_wire_buffer wire_buffer;
@@ -3743,7 +3775,8 @@ extern "C" int naos_process_thread_list_get(na_handle_t process, na_handle_t nam
 	disposition.scope = NA_SCOPE_MEMORY_OBJECT;
 	auto transport = make_transport();
 	const auto client = naos::system::Process::ProcessClient(transport.async(), process);
-	const auto submit_status = client.submit_list_threads(request, &disposition, 1, &invocation, wire, wire_capacity);
+	const auto submit_status =
+	    client.submit_list_threads(request, &disposition, 1, &invocation, wire, wire_capacity);
 	if (submit_status != NA_STATUS_OK)
 		return status_errno(submit_status);
 	int error = wait_service_invocation(invocation);
@@ -3751,7 +3784,8 @@ extern "C" int naos_process_thread_list_get(na_handle_t process, na_handle_t nam
 		_na_handle_close(invocation);
 		return error;
 	}
-	const auto take_status = client.take_list_threads(invocation, response, wire, wire_capacity, nullptr, 0, result);
+	const auto take_status =
+	    client.take_list_threads(invocation, response, wire, wire_capacity, nullptr, 0, result);
 	_na_handle_close(invocation);
 	if (take_status != NA_STATUS_OK)
 		return status_errno(take_status);
@@ -3775,7 +3809,8 @@ extern "C" int naos_process_thread_list_get(na_handle_t process, na_handle_t nam
 		entry.name = nullptr;
 		entry.name_bytes = value.name_bytes;
 		if (value.name_bytes != 0) {
-			if (value.name_offset > name_buffer_size || value.name_bytes > name_buffer_size - value.name_offset)
+			if (value.name_offset > name_buffer_size
+			    || value.name_bytes > name_buffer_size - value.name_offset)
 				return EPROTO;
 			entry.name = static_cast<const char *>(name_address) + value.name_offset;
 		}
@@ -3784,9 +3819,8 @@ extern "C" int naos_process_thread_list_get(na_handle_t process, na_handle_t nam
 	list->next_after_tid = response.next_after_tid;
 	list->name_bytes = response.name_bytes;
 	list->name_required_bytes = response.name_required_bytes;
-	if (response.name_required_bytes > name_buffer_size || response.name_bytes > name_buffer_size ||
-	    response.name_bytes != response.name_required_bytes)
-	{
+	if (response.name_required_bytes > name_buffer_size || response.name_bytes > name_buffer_size
+	    || response.name_bytes != response.name_required_bytes) {
 		for (std::uint32_t i = 0; i < list->count; i++)
 			list->entries[i].name = nullptr;
 		return EOVERFLOW;
@@ -3859,13 +3893,14 @@ extern "C" int naos_service_listen(
 	return result_errno(result);
 }
 
-extern "C" int naos_service_connect_versioned(
+static int service_connect_versioned_with_deadline(
     const char *uri,
     const na_uuid_t *expected_uuid,
     uint64_t requested_rights,
     uint64_t requested_revision,
     uint64_t requested_features,
-    na_handle_t *client
+    na_handle_t *client,
+    const struct timespec *deadline
 ) {
 	if (client == nullptr || expected_uuid == nullptr)
 		return EFAULT;
@@ -3899,7 +3934,7 @@ extern "C" int naos_service_connect_versioned(
 		getAllocator().deallocate(wire, wire_capacity);
 		return status_errno(submit_status);
 	}
-	error = wait_service_invocation(invocation);
+	error = wait_service_invocation(invocation, deadline);
 	if (error != 0) {
 		_na_handle_close(invocation);
 		getAllocator().deallocate(wire, wire_capacity);
@@ -3939,6 +3974,54 @@ extern "C" int naos_service_connect_versioned(
 	}
 	*client = response_resources[0];
 	return 0;
+}
+
+extern "C" int naos_service_connect_versioned(
+    const char *uri,
+    const na_uuid_t *expected_uuid,
+    uint64_t requested_rights,
+    uint64_t requested_revision,
+    uint64_t requested_features,
+    na_handle_t *client
+) {
+	return service_connect_versioned_with_deadline(
+	    uri,
+	    expected_uuid,
+	    requested_rights,
+	    requested_revision,
+	    requested_features,
+	    client,
+	    nullptr
+	);
+}
+
+extern "C" int naos_service_connect_versioned_timeout(
+    const char *uri,
+    const na_uuid_t *expected_uuid,
+    uint64_t requested_rights,
+    uint64_t requested_revision,
+    uint64_t requested_features,
+    uint64_t timeout_millis,
+    na_handle_t *client
+) {
+	struct timespec deadline{};
+	if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
+		return errno != 0 ? errno : EIO;
+	deadline.tv_sec += static_cast<time_t>(timeout_millis / 1000);
+	deadline.tv_nsec += static_cast<long>((timeout_millis % 1000) * 1'000'000);
+	if (deadline.tv_nsec >= 1'000'000'000L) {
+		deadline.tv_sec++;
+		deadline.tv_nsec -= 1'000'000'000L;
+	}
+	return service_connect_versioned_with_deadline(
+	    uri,
+	    expected_uuid,
+	    requested_rights,
+	    requested_revision,
+	    requested_features,
+	    client,
+	    &deadline
+	);
 }
 
 extern "C" int naos_service_connect(
@@ -4332,8 +4415,8 @@ int native_spawn_stdio_internal(
     int stdin_fd,
     int stdout_fd,
     int stderr_fd,
-	uint64_t service_rights,
-	na_handle_t *deferred_process
+    uint64_t service_rights,
+    na_handle_t *deferred_process
 ) {
 	if (deferred_process != nullptr)
 		*deferred_process = NA_HANDLE_INVALID;
@@ -4623,10 +4706,18 @@ extern "C" int naos_native_start_process(na_handle_t process) {
 }
 
 extern "C" int naos_native_spawn_stdio_with_service_manager(
-	pid_t *pid, const char *path, char *const argv[], char *const envp[]
+    pid_t *pid, const char *path, char *const argv[], char *const envp[]
 ) {
 	return native_spawn_stdio_internal(
-	    pid, path, argv, envp, STDIN, STDOUT, STDERR, NA_SERVICE_DIRECTORY_RIGHT_SYSTEM_MANAGER, nullptr
+	    pid,
+	    path,
+	    argv,
+	    envp,
+	    STDIN,
+	    STDOUT,
+	    STDERR,
+	    NA_SERVICE_DIRECTORY_RIGHT_SYSTEM_MANAGER,
+	    nullptr
 	);
 }
 
@@ -5073,9 +5164,7 @@ int prepare_iovecs(const struct iovec *iovs, int iovc, Layout &layout, uint64_t 
 // Bulk payloads live in the thread region; a bounded view lets the existing
 // scatter helper consume them exactly as it consumed the inline response bytes.
 naoidl::bounded_bytes bulk_region_view(uint64_t count) {
-	return naoidl::bounded_bytes{
-	    thread_bulk_region.address, static_cast<uint32_t>(count)
-	};
+	return naoidl::bounded_bytes{thread_bulk_region.address, static_cast<uint32_t>(count)};
 }
 
 void gather_iovecs(uint8_t *destination, const struct iovec *iovs, int iovc) {
@@ -5152,9 +5241,7 @@ int file_readv_call(
 		if (error != 0)
 			return error;
 		naos::system::File::preadv_response response{};
-		if (!naos::system::File::decode_preadv_response(
-		        result.bytes, result.byte_count, response
-		    )
+		if (!naos::system::File::decode_preadv_response(result.bytes, result.byte_count, response)
 		    || response.count > total) {
 			destroy_result(result);
 			return EIO;
@@ -6256,6 +6343,20 @@ retry_terminal_watch:
 				ready++;
 				continue;
 			}
+			if (info.binding == NA_BINDING_CLIENT_END
+			    && (info.scope == NA_SCOPE_FILE || info.scope == NA_SCOPE_DIRECTORY)) {
+				// A regular file remains readable at EOF. The endpoint's
+				// readiness describes protocol traffic, not file data.
+				if (info.signals & NA_SIGNAL_OBJECT_REVOKED)
+					fds[i].revents = POLLERR;
+				else if (info.signals & NA_SIGNAL_PEER_CLOSED)
+					fds[i].revents = POLLHUP;
+				else
+					fds[i].revents = fds[i].events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM);
+				if (fds[i].revents != 0)
+					ready++;
+				continue;
+			}
 			na_signal_t signals = NA_SIGNAL_PEER_CLOSED;
 			if ((fds[i].events & (POLLIN | POLLPRI)) != 0)
 				signals |= NA_SIGNAL_READABLE;
@@ -6326,7 +6427,9 @@ retry_terminal_watch:
 			ready++;
 			continue;
 		}
-		append_wait(terminal_entries[i].invocation, NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP);
+		append_wait(
+		    terminal_entries[i].invocation, NA_EPOLL_EVENT_READABLE | NA_EPOLL_EVENT_HANGUP
+		);
 	}
 
 	auto wait_registered = [&](const struct timespec *deadline) -> na_status_t {
@@ -6519,12 +6622,18 @@ retry_terminal_watch:
 }
 
 int Sysdeps<Pselect>::operator()(
-	int num_fds, fd_set *read_set, fd_set *write_set, fd_set *except_set,
-	const struct timespec *timeout, const sigset_t *sigmask, int *num_events
+    int num_fds,
+    fd_set *read_set,
+    fd_set *write_set,
+    fd_set *except_set,
+    const struct timespec *timeout,
+    const sigset_t *sigmask,
+    int *num_events
 ) {
 	if (num_fds < 0 || num_fds > FD_SETSIZE || num_events == nullptr)
 		return EINVAL;
-	if (timeout != nullptr && (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L))
+	if (timeout != nullptr
+	    && (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000L))
 		return EINVAL;
 
 	// NaOS currently has no signal-mask trampoline. Polling the descriptors is
@@ -6535,9 +6644,10 @@ int Sysdeps<Pselect>::operator()(
 	int timeout_ms = -1;
 	if (timeout != nullptr) {
 		const uint64_t seconds = static_cast<uint64_t>(timeout->tv_sec);
-		const uint64_t milliseconds = static_cast<uint64_t>((timeout->tv_nsec + 999999L) / 1000000L);
-		if (seconds > static_cast<uint64_t>(INT_MAX) / 1000 ||
-			seconds * 1000 > static_cast<uint64_t>(INT_MAX) - milliseconds) {
+		const uint64_t milliseconds =
+		    static_cast<uint64_t>((timeout->tv_nsec + 999999L) / 1000000L);
+		if (seconds > static_cast<uint64_t>(INT_MAX) / 1000
+		    || seconds * 1000 > static_cast<uint64_t>(INT_MAX) - milliseconds) {
 			timeout_ms = INT_MAX;
 		} else {
 			timeout_ms = static_cast<int>(seconds * 1000 + milliseconds);
@@ -6547,7 +6657,7 @@ int Sysdeps<Pselect>::operator()(
 	struct pollfd *pollfds = nullptr;
 	if (num_fds != 0) {
 		pollfds = static_cast<struct pollfd *>(
-			getAllocator().allocate(sizeof(struct pollfd) * static_cast<std::size_t>(num_fds))
+		    getAllocator().allocate(sizeof(struct pollfd) * static_cast<std::size_t>(num_fds))
 		);
 		if (pollfds == nullptr)
 			return ENOMEM;
@@ -6564,12 +6674,13 @@ int Sysdeps<Pselect>::operator()(
 	}
 
 	int poll_events = 0;
-	const int error = Sysdeps<Poll>{}(
-		pollfds, static_cast<nfds_t>(num_fds), timeout_ms, &poll_events
-	);
+	const int error =
+	    Sysdeps<Poll>{}(pollfds, static_cast<nfds_t>(num_fds), timeout_ms, &poll_events);
 	if (error != 0) {
 		if (pollfds != nullptr)
-			getAllocator().deallocate(pollfds, sizeof(struct pollfd) * static_cast<std::size_t>(num_fds));
+			getAllocator().deallocate(
+			    pollfds, sizeof(struct pollfd) * static_cast<std::size_t>(num_fds)
+			);
 		return error;
 	}
 
@@ -6585,22 +6696,24 @@ int Sysdeps<Pselect>::operator()(
 		const short revents = pollfds[fd].revents;
 		if ((revents & POLLNVAL) != 0) {
 			if (pollfds != nullptr)
-				getAllocator().deallocate(pollfds, sizeof(struct pollfd) * static_cast<std::size_t>(num_fds));
+				getAllocator().deallocate(
+				    pollfds, sizeof(struct pollfd) * static_cast<std::size_t>(num_fds)
+				);
 			return EBADF;
 		}
 		bool selected = false;
 		if (read_set != nullptr && (revents & (POLLIN | POLLHUP | POLLERR)) != 0
-			&& (pollfds[fd].events & POLLIN) != 0) {
+		    && (pollfds[fd].events & POLLIN) != 0) {
 			FD_SET(fd, read_set);
 			selected = true;
 		}
 		if (write_set != nullptr && (revents & (POLLOUT | POLLHUP | POLLERR)) != 0
-			&& (pollfds[fd].events & POLLOUT) != 0) {
+		    && (pollfds[fd].events & POLLOUT) != 0) {
 			FD_SET(fd, write_set);
 			selected = true;
 		}
 		if (except_set != nullptr && (revents & POLLPRI) != 0
-			&& (pollfds[fd].events & POLLPRI) != 0) {
+		    && (pollfds[fd].events & POLLPRI) != 0) {
 			FD_SET(fd, except_set);
 			selected = true;
 		}
@@ -6608,7 +6721,9 @@ int Sysdeps<Pselect>::operator()(
 			ready++;
 	}
 	if (pollfds != nullptr)
-		getAllocator().deallocate(pollfds, sizeof(struct pollfd) * static_cast<std::size_t>(num_fds));
+		getAllocator().deallocate(
+		    pollfds, sizeof(struct pollfd) * static_cast<std::size_t>(num_fds)
+		);
 	*num_events = ready;
 	return 0;
 }
@@ -6861,10 +6976,13 @@ Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusage *r
 	naos::system::Process::wait_response response{};
 	bool decoded = false;
 	if (pid > 0) {
-		decoded = naos::system::Process::decode_wait_response(result.bytes, result.byte_count, response);
+		decoded =
+		    naos::system::Process::decode_wait_response(result.bytes, result.byte_count, response);
 	} else {
 		naos::system::Process::wait_children_response children{};
-		decoded = naos::system::Process::decode_wait_children_response(result.bytes, result.byte_count, children);
+		decoded = naos::system::Process::decode_wait_children_response(
+		    result.bytes, result.byte_count, children
+		);
 		if (decoded) {
 			response.status = children.status;
 			response.pid = children.pid;
@@ -6903,9 +7021,11 @@ Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusage *r
 		ru->ru_minflt = static_cast<long>(response.page_faults);
 		ru->ru_majflt = 0;
 		if (response.page_size != 0)
-			ru->ru_maxrss = static_cast<long>((response.peak_rss_pages * response.page_size) / 1024);
+			ru->ru_maxrss =
+			    static_cast<long>((response.peak_rss_pages * response.page_size) / 1024);
 		if (response.page_size != 0) {
-			ru->ru_isrss = static_cast<long>((response.user_stack_pages * response.page_size) / 1024);
+			ru->ru_isrss =
+			    static_cast<long>((response.user_stack_pages * response.page_size) / 1024);
 			ru->ru_ixrss = static_cast<long>((response.text_pages * response.page_size) / 1024);
 			ru->ru_idrss = static_cast<long>((response.resident_pages * response.page_size) / 1024);
 		}
@@ -7058,7 +7178,8 @@ Sysdeps<ReadEntries>::operator()(int handle, void *buffer, size_t max_size, size
 		return 0;
 	}
 	const uint8_t *records = naos_native::thread_bulk_region.address;
-	if (records == nullptr || response.bytes > budget || response.bytes > naos_native::thread_bulk_region.size) {
+	if (records == nullptr || response.bytes > budget
+	    || response.bytes > naos_native::thread_bulk_region.size) {
 		naos_native::destroy_result(result);
 		return EIO;
 	}
@@ -7074,14 +7195,16 @@ Sysdeps<ReadEntries>::operator()(int handle, void *buffer, size_t max_size, size
 		const uint64_t inode = naos_native::get_u64(record);
 		const uint32_t type = naos_native::get_u32(record + 8);
 		const uint32_t name_bytes = naos_native::get_u32(record + 12);
-		if (name_bytes == 0 || name_bytes > sizeof(output->d_name) ||
-			static_cast<uint64_t>(16) + name_bytes > response.bytes - record_offset ||
-			record[16 + name_bytes - 1] != 0) {
+		if (name_bytes == 0 || name_bytes > sizeof(output->d_name)
+		    || static_cast<uint64_t>(16) + name_bytes > response.bytes - record_offset
+		    || record[16 + name_bytes - 1] != 0) {
 			naos_native::destroy_result(result);
 			return EIO;
 		}
 
-		auto *entry = reinterpret_cast<dirent *>(static_cast<uint8_t *>(buffer) + entry_count * sizeof(dirent));
+		auto *entry = reinterpret_cast<dirent *>(
+		    static_cast<uint8_t *>(buffer) + entry_count * sizeof(dirent)
+		);
 		memset(entry, 0, sizeof(*entry));
 		entry->d_ino = inode;
 		entry->d_off = static_cast<off_t>(offset + entry_count + 1);
