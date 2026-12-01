@@ -112,7 +112,7 @@ SYS_CALL(41, _na_process_handle_open)
 SYS_CALL(42, _na_process_spawn)
 SYS_CALL(43, _na_pipe_create)
 SYS_CALL(44, _na_memory_create)
-SYS_CALL(46, _na_power_off)
+SYS_CALL(46, _na_memory_protect)
 
 #define OPEN_MODE_READ 1
 #define OPEN_MODE_WRITE 2
@@ -6806,6 +6806,22 @@ int Sysdeps<VmMap>::operator()(
 	*window = reinterpret_cast<void *>(frame.address);
 	return 0;
 }
+int Sysdeps<VmProtect>::operator()(void *pointer, size_t size, int prot) {
+	if (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC))
+		return EINVAL;
+	na_memory_protect_frame_t frame{};
+	frame.struct_size = sizeof(frame);
+	if (prot & PROT_READ)
+		frame.flags |= NA_MEMORY_PROTECT_READ;
+	if (prot & PROT_WRITE)
+		frame.flags |= NA_MEMORY_PROTECT_WRITE;
+	if (prot & PROT_EXEC)
+		frame.flags |= NA_MEMORY_PROTECT_EXEC;
+	frame.address = reinterpret_cast<uint64_t>(pointer);
+	frame.length = size;
+	return naos_native::status_errno(_na_memory_protect(&frame));
+}
+
 int Sysdeps<VmUnmap>::operator()(void *pointer, size_t size) {
 	na_memory_unmap_frame_t frame{};
 	frame.struct_size = sizeof(frame);

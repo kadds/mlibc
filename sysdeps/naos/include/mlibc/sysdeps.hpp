@@ -83,6 +83,7 @@ struct NaosSysdepTags :
 	Unlinkat,
 	Unlockpt,
 	VmMap,
+	VmProtect,
 	VmUnmap,
 	Waitpid,
 	Write,
