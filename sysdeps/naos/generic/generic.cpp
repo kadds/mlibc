@@ -572,6 +572,9 @@ bool decode_directory_stat(const uint8_t *bytes, uint64_t size, struct stat &val
 }
 
 fd_slot fd_slots[max_fds] = {};
+na_process_fd_entry_t exec_inherited_fd_buffer[max_fds] = {};
+na_process_fd_entry_t bootstrap_inherited_fd_buffer[max_fds] = {};
+na_handle_t exec_close_on_exec_handle_buffer[max_fds * 2] = {};
 na_handle_t service_directory = NA_HANDLE_INVALID;
 bool bootstrapped = false;
 volatile uint32_t fd_lock = 0;
@@ -1082,51 +1085,39 @@ void reset_after_fork() {
 	}
 }
 
-void close_cloexec() {
-	na_handle_t handles[max_fds * 2] = {};
-	uint64_t handle_count = 0;
-	auto queue_close = [&](na_handle_t handle) {
-		if (handle == NA_HANDLE_INVALID)
-			return;
-		for (uint64_t i = 0; i < handle_count; i++) {
-			if (handles[i] == handle)
-				return;
-		}
-		handles[handle_count++] = handle;
-	};
+uint32_t capture_exec_close_on_exec_handles(int excluded_fd, na_handle_t root, na_handle_t current,
+											na_handle_t service) {
+	uint32_t count = 0;
 	lock_fds();
-	for (int fd = 0; fd < max_fds; fd++) {
-		if (fd_slots[fd].handle != NA_HANDLE_INVALID && (fd_slots[fd].fd_flags & FD_CLOEXEC) != 0) {
-			const auto handle = fd_slots[fd].handle;
-			const auto job_control = fd_slots[fd].job_control;
-			const bool terminal = fd_slots[fd].terminal;
-			fd_slots[fd] = {};
-			bool close_handle = true;
-			bool close_job_control = true;
-			if (terminal) {
-				for (int candidate = 0; candidate < max_fds; candidate++) {
-					if (!fd_slots[candidate].terminal)
-						continue;
-					if (fd_slots[candidate].handle == handle)
-						close_handle = false;
-					if (fd_slots[candidate].job_control == job_control)
-						close_job_control = false;
-				}
-			} else {
-				// File/Directory handles may be shared with other descriptors or
-				// the cwd/root bindings; shared_release reports whether the last
-				// runtime owner is going away.
-				close_handle = shared_release(handle);
-			}
-			if (close_handle)
-				queue_close(handle);
-			if (close_job_control)
-				queue_close(job_control);
+	auto referenced_by_inheritable_fd = [&](na_handle_t handle) {
+		if (handle == NA_HANDLE_INVALID || handle == root || handle == current || handle == service)
+			return true;
+		for (int candidate = STDERR + 1; candidate < max_fds; candidate++) {
+			const auto &slot = fd_slots[candidate];
+			if (slot.handle == NA_HANDLE_INVALID || (slot.fd_flags & FD_CLOEXEC) != 0)
+				continue;
+			if (slot.handle == handle || slot.job_control == handle)
+				return true;
 		}
+		return false;
+	};
+	auto append_unique = [&](na_handle_t handle) {
+		if (referenced_by_inheritable_fd(handle))
+			return;
+		for (uint32_t previous = 0; previous < count; previous++)
+			if (exec_close_on_exec_handle_buffer[previous] == handle)
+				return;
+		exec_close_on_exec_handle_buffer[count++] = handle;
+	};
+	for (int fd = STDERR + 1; fd < max_fds; fd++) {
+		const auto &slot = fd_slots[fd];
+		if (fd == excluded_fd || slot.handle == NA_HANDLE_INVALID || (slot.fd_flags & FD_CLOEXEC) == 0)
+			continue;
+		append_unique(slot.handle);
+		append_unique(slot.job_control);
 	}
 	unlock_fds();
-	for (uint64_t i = 0; i < handle_count; i++)
-		_na_handle_close(handles[i]);
+	return count;
 }
 
 int status_errno(uint64_t status) {
@@ -1213,6 +1204,8 @@ int ensure_bootstrap() {
 		return 0;
 	na_bootstrap_frame_t frame{};
 	frame.struct_size = sizeof(frame);
+	frame.inherited_fds = reinterpret_cast<uint64_t>(bootstrap_inherited_fd_buffer);
+	frame.inherited_fd_capacity = max_fds;
 	auto status = _na_bootstrap(&frame);
 	// Kernel-launched early modules deliberately have no root/cwd in their
 	// first bootstrap. Retry with the explicit flag after the normal
@@ -1222,51 +1215,65 @@ int ensure_bootstrap() {
 		frame = {};
 		frame.struct_size = sizeof(frame);
 		frame.flags = NA_BOOTSTRAP_FLAG_EARLY_SERVICE;
+		frame.inherited_fds = reinterpret_cast<uint64_t>(bootstrap_inherited_fd_buffer);
+		frame.inherited_fd_capacity = max_fds;
 		status = _na_bootstrap(&frame);
 	}
 	if (status != NA_STATUS_OK) {
 		return status_errno(status);
 	}
-	const bool early_service = frame.flags == NA_BOOTSTRAP_FLAG_EARLY_SERVICE;
-	if (frame.service_directory == NA_HANDLE_INVALID || frame.stdin_stream == NA_HANDLE_INVALID
-	    || frame.stdout_stream == NA_HANDLE_INVALID || frame.stderr_stream == NA_HANDLE_INVALID
+	constexpr uint32_t known_bootstrap_flags =
+	    NA_BOOTSTRAP_FLAG_EARLY_SERVICE | NA_BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT;
+	const bool early_service = (frame.flags & NA_BOOTSTRAP_FLAG_EARLY_SERVICE) != 0;
+	const bool exec_fd_snapshot = (frame.flags & NA_BOOTSTRAP_FLAG_EXEC_FD_SNAPSHOT) != 0;
+	if ((frame.flags & ~known_bootstrap_flags) != 0 || (early_service && exec_fd_snapshot))
+		return EIO;
+	if (frame.service_directory == NA_HANDLE_INVALID
+	    || (!exec_fd_snapshot &&
+	        (frame.stdin_stream == NA_HANDLE_INVALID || frame.stdout_stream == NA_HANDLE_INVALID ||
+	         frame.stderr_stream == NA_HANDLE_INVALID))
 	    || (!early_service
 	        && (frame.root_directory == NA_HANDLE_INVALID
 	            || frame.current_directory == NA_HANDLE_INVALID))) {
 		return EIO;
 	}
+	if (frame.inherited_fd_count > frame.inherited_fd_capacity
+	    || frame.inherited_fd_count > NA_PROCESS_FD_MAX_INHERITED)
+		return EIO;
 	na_handle_t stdin_job_control = NA_HANDLE_INVALID;
 	na_handle_t stdout_job_control = NA_HANDLE_INVALID;
 	na_handle_t stderr_job_control = NA_HANDLE_INVALID;
 	bool master = false;
-	if (terminal_handle_scope(frame.stdin_stream, master)) {
-		const int error = terminal_job_control_for(frame.stdin_stream, master, stdin_job_control);
-		if (error != 0)
+	if (!exec_fd_snapshot) {
+		if (terminal_handle_scope(frame.stdin_stream, master)) {
+			const int error = terminal_job_control_for(frame.stdin_stream, master, stdin_job_control);
+			if (error != 0)
+				return EIO;
+		}
+		if (frame.stdout_stream == frame.stdin_stream) {
+			stdout_job_control = stdin_job_control;
+		} else if (
+		    terminal_handle_scope(frame.stdout_stream, master)
+		    && terminal_job_control_for(frame.stdout_stream, master, stdout_job_control) != 0
+		) {
+			if (stdin_job_control != NA_HANDLE_INVALID)
+				_na_handle_close(stdin_job_control);
 			return EIO;
-	}
-	if (frame.stdout_stream == frame.stdin_stream) {
-		stdout_job_control = stdin_job_control;
-	} else if (
-	    terminal_handle_scope(frame.stdout_stream, master)
-	    && terminal_job_control_for(frame.stdout_stream, master, stdout_job_control) != 0
-	) {
-		if (stdin_job_control != NA_HANDLE_INVALID)
-			_na_handle_close(stdin_job_control);
-		return EIO;
-	}
-	if (frame.stderr_stream == frame.stdin_stream) {
-		stderr_job_control = stdin_job_control;
-	} else if (frame.stderr_stream == frame.stdout_stream) {
-		stderr_job_control = stdout_job_control;
-	} else if (
-	    terminal_handle_scope(frame.stderr_stream, master)
-	    && terminal_job_control_for(frame.stderr_stream, master, stderr_job_control) != 0
-	) {
-		if (stdin_job_control != NA_HANDLE_INVALID)
-			_na_handle_close(stdin_job_control);
-		if (stdout_job_control != NA_HANDLE_INVALID && stdout_job_control != stdin_job_control)
-			_na_handle_close(stdout_job_control);
-		return EIO;
+		}
+		if (frame.stderr_stream == frame.stdin_stream) {
+			stderr_job_control = stdin_job_control;
+		} else if (frame.stderr_stream == frame.stdout_stream) {
+			stderr_job_control = stdout_job_control;
+		} else if (
+		    terminal_handle_scope(frame.stderr_stream, master)
+		    && terminal_job_control_for(frame.stderr_stream, master, stderr_job_control) != 0
+		) {
+			if (stdin_job_control != NA_HANDLE_INVALID)
+				_na_handle_close(stdin_job_control);
+			if (stdout_job_control != NA_HANDLE_INVALID && stdout_job_control != stdin_job_control)
+				_na_handle_close(stdout_job_control);
+			return EIO;
+		}
 	}
 	lock_fds();
 	auto install_stdio = [](na_handle_t handle, bool write, na_handle_t job_control) {
@@ -1282,19 +1289,103 @@ int ensure_bootstrap() {
 		    job_control
 		};
 	};
-	fd_slots[STDIN] = install_stdio(frame.stdin_stream, false, stdin_job_control);
-	fd_slots[STDOUT] = install_stdio(frame.stdout_stream, true, stdout_job_control);
-	fd_slots[STDERR] = install_stdio(frame.stderr_stream, true, stderr_job_control);
+	if (!exec_fd_snapshot) {
+		fd_slots[STDIN] = install_stdio(frame.stdin_stream, false, stdin_job_control);
+		fd_slots[STDOUT] = install_stdio(frame.stdout_stream, true, stdout_job_control);
+		fd_slots[STDERR] = install_stdio(frame.stderr_stream, true, stderr_job_control);
+	}
+	for (uint32_t index = 0; index < frame.inherited_fd_count; index++) {
+		const auto &inherited = bootstrap_inherited_fd_buffer[index];
+		if (inherited.fd >= max_fds || (inherited.fd < 3 && !exec_fd_snapshot)
+		    || inherited.handle == NA_HANDLE_INVALID) {
+			unlock_fds();
+			return EIO;
+		}
+		const bool terminal = (inherited.attributes & NA_PROCESS_FD_FLAG_TERMINAL) != 0;
+		const bool master = (inherited.attributes & NA_PROCESS_FD_FLAG_MASTER) != 0;
+		fd_slot slot{
+		    inherited.handle,
+		    static_cast<int>(inherited.flags),
+		    0,
+		    descriptor_kind_for_handle(inherited.handle, terminal),
+		    terminal,
+		    master,
+		    inherited.job_control
+		};
+		slot.tostop = (inherited.attributes & NA_PROCESS_FD_FLAG_TOSTOP) != 0;
+		slot.pty_number = inherited.pty_number;
+		slot.pty_locator = inherited.pty_locator;
+		slot.has_pty_locator = (inherited.attributes & NA_PROCESS_FD_FLAG_HAS_PTY_LOCATOR) != 0;
+		fd_slots[inherited.fd] = slot;
+	}
+	for (uint32_t index = 0; index < frame.inherited_fd_count; index++) {
+		const auto &inherited = bootstrap_inherited_fd_buffer[index];
+		if ((inherited.attributes & NA_PROCESS_FD_FLAG_TERMINAL) != 0
+		    || !handle_is_sharable_binding(inherited.handle))
+			continue;
+		for (uint32_t previous = 0; previous < index; previous++) {
+			const auto &other = bootstrap_inherited_fd_buffer[previous];
+			if (other.handle == inherited.handle) {
+				shared_retain(inherited.handle);
+				break;
+			}
+		}
+	}
 	// Runtime-owned bindings (PRD §5.3 item 4): identical bootstrap handles
 	// collapse into one shared binding; otherwise each role owns its endpoint.
 	// Early services install these roles later, after the mount manager has
 	// published the root route.
-	root_binding = early_service ? nullptr : binding_acquire(frame.root_directory, false);
-	current_binding = early_service ? nullptr : binding_acquire(frame.current_directory, false);
+	auto referenced_by_fd = [&](na_handle_t handle) {
+		for (uint32_t index = 0; index < frame.inherited_fd_count; index++) {
+			const auto &inherited = bootstrap_inherited_fd_buffer[index];
+			if ((inherited.attributes & NA_PROCESS_FD_FLAG_TERMINAL) == 0
+			    && inherited.handle == handle)
+				return true;
+		}
+		return false;
+	};
+	root_binding =
+	    early_service
+	        ? nullptr
+	        : binding_acquire(frame.root_directory, referenced_by_fd(frame.root_directory));
+	current_binding =
+	    early_service
+	        ? nullptr
+	        : binding_acquire(frame.current_directory, referenced_by_fd(frame.current_directory));
 	service_directory = frame.service_directory;
 	bootstrapped = true;
 	unlock_fds();
 	return 0;
+}
+
+uint32_t capture_exec_inherited_fds(int excluded_fd) {
+	uint32_t count = 0;
+	lock_fds();
+	for (int fd = STDIN; fd < max_fds; fd++) {
+		if (fd == excluded_fd)
+			continue;
+		const auto &slot = fd_slots[fd];
+		if (slot.handle == NA_HANDLE_INVALID || (slot.fd_flags & FD_CLOEXEC) != 0)
+			continue;
+		auto &inherited = exec_inherited_fd_buffer[count++];
+		inherited = {};
+		inherited.fd = static_cast<uint32_t>(fd);
+		inherited.flags = static_cast<uint32_t>(slot.flags);
+		inherited.handle = slot.handle;
+		inherited.job_control = slot.job_control;
+		inherited.pty_number = slot.pty_number;
+		if (slot.terminal)
+			inherited.attributes |= NA_PROCESS_FD_FLAG_TERMINAL;
+		if (slot.master)
+			inherited.attributes |= NA_PROCESS_FD_FLAG_MASTER;
+		if (slot.tostop)
+			inherited.attributes |= NA_PROCESS_FD_FLAG_TOSTOP;
+		if (slot.has_pty_locator)
+			inherited.attributes |= NA_PROCESS_FD_FLAG_HAS_PTY_LOCATOR;
+		inherited.pty_locator = slot.pty_locator;
+	}
+	unlock_fds();
+	return count;
 }
 
 /// Install the mounted root for the kernel-launched init module.
@@ -6911,9 +7002,8 @@ void Sysdeps<TcbDestroy>::operator()(void *tcb) { destroyTcb(static_cast<Tcb *>(
 int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *const envp[]) {
 	int executable_fd = -1;
 	int error = naos_native::open_path(path, O_RDONLY, 0, &executable_fd);
-	if (error != 0) {
+	if (error != 0)
 		return error;
-	}
 
 	const auto source = naos_native::handle_for_fd(executable_fd);
 	na_handle_t executable = NA_HANDLE_INVALID;
@@ -6947,11 +7037,18 @@ int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *cons
 	frame.root_directory = naos_native::root_directory();
 	frame.current_directory = naos_native::current_directory();
 	frame.service_directory = naos_native::service_directory;
-	naos_native::close_cloexec();
+	frame.inherited_fds = reinterpret_cast<uint64_t>(naos_native::exec_inherited_fd_buffer);
+	frame.inherited_fd_count = naos_native::capture_exec_inherited_fds(executable_fd);
+	frame.close_on_exec_handles = reinterpret_cast<uint64_t>(naos_native::exec_close_on_exec_handle_buffer);
+	frame.close_on_exec_count = naos_native::capture_exec_close_on_exec_handles(
+	    executable_fd, frame.root_directory, frame.current_directory, frame.service_directory);
 	const int64_t status = _na_process_exec(&frame);
 	_na_handle_close(executable);
 	(void)close_executable();
-	return naos_syscall_error(status);
+	// The exec syscall returns a NaOS status value. Preserve the POSIX
+	// executable-format error used by execve/posix_spawn instead of exposing
+	// NA_STATUS_NOT_SUPPORTED's numeric value as an unrelated errno.
+	return status == NA_STATUS_NOT_SUPPORTED ? ENOEXEC : naos_native::status_errno(status);
 }
 
 int
@@ -7764,7 +7861,30 @@ uid_t Sysdeps<GetUid>::operator()() { return 0; }
 uid_t Sysdeps<GetEuid>::operator()() { return 0; }
 gid_t Sysdeps<GetGid>::operator()() { return 0; }
 gid_t Sysdeps<GetEgid>::operator()() { return 0; }
-pid_t Sysdeps<GetPpid>::operator()() { return 0; }
+pid_t Sysdeps<GetPpid>::operator()() {
+	na_handle_t process = NA_HANDLE_INVALID;
+	if (open_process_capability(0, process) != 0)
+		return 0;
+	naos::system::Process::get_info_request request{};
+	naos_native::call_result result;
+	const int error = naos_native::encoded_native_call(
+	    process,
+	    NA_METHOD_PROCESS_GET_INFO,
+	    request,
+	    naos::system::Process::encode_get_info_request,
+	    result
+	);
+	_na_handle_close(process);
+	if (error != 0)
+		return 0;
+	naos::system::Process::get_info_response response{};
+	const bool decoded = result.resource_count == 0
+	                     && naos::system::Process::decode_get_info_response(
+	                         result.bytes, result.byte_count, response
+	                     );
+	naos_native::destroy_result(result);
+	return decoded ? static_cast<pid_t>(response.parent_pid) : 0;
+}
 
 int Sysdeps<Kill>::operator()(int pid, int sig) {
 	na_signal_target_t target{};

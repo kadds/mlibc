@@ -13,9 +13,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern "C" int naos_native_spawn(pid_t *__restrict pid, const char *__restrict path,
-		char *const argv[], char *const envp[]) __attribute__((weak));
-
 /*
  * Musl places this in a seperate header called fdop.h
  * This header isn't present in glibc, or on my host, so I
@@ -267,9 +264,10 @@ int posix_spawn(pid_t *__restrict res, const char *__restrict path,
 		const posix_spawnattr_t *__restrict attrs,
 		char *const argv[], char *const envp[]) {
 	/*
-	 * Keep the POSIX entry point on the fork + exec path.  The native NaOS
-	 * spawn primitive currently bootstraps only the standard streams and does
-	 * not yet transfer every non-CLOEXEC descriptor or spawn attribute.
+	 * POSIX spawn inherits every non-CLOEXEC descriptor even when file actions
+	 * and attributes are empty. The native NaOS entry transfers only stdio, so
+	 * this API must keep the fork + exec path until it can preserve the complete
+	 * descriptor table.
 	 */
 	return posix_spawn_impl(res, path, file_actions, attrs, argv, envp, execve);
 }
