@@ -43,6 +43,7 @@
 #include <naos/service_directory.hpp>
 #include <naos/syscall.h>
 #include <naos/system_status.h>
+#include <new>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -98,6 +99,8 @@ SYS_CALL(26, _na_handle_restrict)
 SYS_CALL(27, _na_handle_get_info)
 SYS_CALL(28, _na_protocol_descriptor_create)
 SYS_CALL(29, _na_protocol_endpoint_create)
+SYS_CALL(50, _na_protocol_endpoint_metrics_get)
+SYS_CALL(51, _na_protocol_endpoint_metrics_control)
 SYS_CALL(30, _na_invoke_submit)
 SYS_CALL(31, _na_invoke_oneway)
 SYS_CALL(32, _na_invocation_cancel)
@@ -326,7 +329,8 @@ int native_call_with_resources(
     uint64_t request_bytes,
     na_resource_disposition_t *dispositions,
     uint64_t disposition_count,
-    call_result &result
+    call_result &result,
+    const struct timespec *deadline = nullptr
 );
 
 // Defined with the errno mapping table further down; the region helpers above
@@ -368,6 +372,26 @@ struct native_wire_buffer {
 			getAllocator().deallocate(bytes, capacity);
 	}
 	operator uint8_t *() const { return bytes; }
+};
+
+template <typename T>
+struct native_heap_object {
+	T *value = nullptr;
+
+	native_heap_object() {
+		void *storage = getAllocator().allocate(sizeof(T));
+		if (storage != nullptr)
+			value = ::new (storage) T{};
+	}
+	native_heap_object(const native_heap_object &) = delete;
+	native_heap_object &operator=(const native_heap_object &) = delete;
+	~native_heap_object() {
+		if (value != nullptr) {
+			value->~T();
+			getAllocator().deallocate(value, sizeof(T));
+		}
+	}
+	T *operator->() const { return value; }
 };
 
 int grow_call_buffer(uint8_t *&buffer, uint64_t &capacity, uint64_t required) {
@@ -1085,8 +1109,9 @@ void reset_after_fork() {
 	}
 }
 
-uint32_t capture_exec_close_on_exec_handles(int excluded_fd, na_handle_t root, na_handle_t current,
-											na_handle_t service) {
+uint32_t capture_exec_close_on_exec_handles(
+    int excluded_fd, na_handle_t root, na_handle_t current, na_handle_t service
+) {
 	uint32_t count = 0;
 	lock_fds();
 	auto referenced_by_inheritable_fd = [&](na_handle_t handle) {
@@ -1111,7 +1136,8 @@ uint32_t capture_exec_close_on_exec_handles(int excluded_fd, na_handle_t root, n
 	};
 	for (int fd = STDERR + 1; fd < max_fds; fd++) {
 		const auto &slot = fd_slots[fd];
-		if (fd == excluded_fd || slot.handle == NA_HANDLE_INVALID || (slot.fd_flags & FD_CLOEXEC) == 0)
+		if (fd == excluded_fd || slot.handle == NA_HANDLE_INVALID
+		    || (slot.fd_flags & FD_CLOEXEC) == 0)
 			continue;
 		append_unique(slot.handle);
 		append_unique(slot.job_control);
@@ -1229,9 +1255,9 @@ int ensure_bootstrap() {
 	if ((frame.flags & ~known_bootstrap_flags) != 0 || (early_service && exec_fd_snapshot))
 		return EIO;
 	if (frame.service_directory == NA_HANDLE_INVALID
-	    || (!exec_fd_snapshot &&
-	        (frame.stdin_stream == NA_HANDLE_INVALID || frame.stdout_stream == NA_HANDLE_INVALID ||
-	         frame.stderr_stream == NA_HANDLE_INVALID))
+	    || (!exec_fd_snapshot
+	        && (frame.stdin_stream == NA_HANDLE_INVALID || frame.stdout_stream == NA_HANDLE_INVALID
+	            || frame.stderr_stream == NA_HANDLE_INVALID))
 	    || (!early_service
 	        && (frame.root_directory == NA_HANDLE_INVALID
 	            || frame.current_directory == NA_HANDLE_INVALID))) {
@@ -1246,7 +1272,8 @@ int ensure_bootstrap() {
 	bool master = false;
 	if (!exec_fd_snapshot) {
 		if (terminal_handle_scope(frame.stdin_stream, master)) {
-			const int error = terminal_job_control_for(frame.stdin_stream, master, stdin_job_control);
+			const int error =
+			    terminal_job_control_for(frame.stdin_stream, master, stdin_job_control);
 			if (error != 0)
 				return EIO;
 		}
@@ -3534,8 +3561,9 @@ extern "C" int naos_system_status_get(na_handle_t handle, na_system_status_t *st
 	na_handle_t invocation = NA_HANDLE_INVALID;
 	na_result_frame_t result{};
 	naos::system::SystemStatus::get_request request{};
-	naos::system::SystemStatus::SystemStatus value{};
-	naos::system::SystemStatus::get_response response{};
+	native_heap_object<naos::system::SystemStatus::get_response> response;
+	if (response.value == nullptr)
+		return ENOMEM;
 	auto transport = make_transport();
 	const auto client = naos::system::SystemStatus::SystemStatusClient(transport.async(), handle);
 	const auto submit_status =
@@ -3549,7 +3577,7 @@ extern "C" int naos_system_status_get(na_handle_t handle, na_system_status_t *st
 		return error;
 	}
 	const auto take_status =
-	    client.take_get(invocation, response, wire, wire_capacity, nullptr, 0, result);
+	    client.take_get(invocation, *response.value, wire, wire_capacity, nullptr, 0, result);
 	_na_handle_close(invocation);
 	if (take_status != NA_STATUS_OK)
 		return status_errno(take_status);
@@ -3558,7 +3586,7 @@ extern "C" int naos_system_status_get(na_handle_t handle, na_system_status_t *st
 	if (result.actual_resources != 0)
 		return EPROTO;
 
-	value = response.value;
+	const auto &value = response->value;
 	status->sample_sequence = value.sample_sequence;
 	status->sample_time_us = value.sample_time_us;
 	status->page_size = value.page_size;
@@ -3587,6 +3615,117 @@ extern "C" int naos_system_status_get(na_handle_t handle, na_system_status_t *st
 	status->page_faults = value.page_faults;
 	status->allocation_failures = value.allocation_failures;
 	status->flags = value.flags;
+	status->sample_time_ns = value.sample_time_ns;
+	status->clock_domain = value.clock_domain;
+	status->allocation_requests = value.allocation_requests;
+	status->requested_pages = value.requested_pages;
+	status->buddy_max_order = value.buddy_max_order;
+	for (std::uint32_t order = 0; order < NA_SYSTEM_BUDDY_ORDER_COUNT; ++order) {
+		status->buddy_free_blocks[order] = value.buddy_free_blocks[order];
+		status->buddy_allocations[order] = value.buddy_allocations[order];
+		status->buddy_frees[order] = value.buddy_frees[order];
+	}
+	status->cpu_count = value.cpu_count;
+	status->cow_faults = value.cow_faults;
+	status->tlb_shootdowns = value.tlb_shootdowns;
+	status->tlb_shootdown_cpus = value.tlb_shootdown_cpus;
+	for (std::uint32_t order = 0; order < NA_SYSTEM_BUDDY_FAILURE_ORDER_COUNT; ++order)
+		status->allocation_failures_by_order[order] = value.allocation_failures_by_order[order];
+	status->slab_cache_count = value.slab_cache_count < NA_SYSTEM_SLAB_CACHE_CAPACITY
+	                               ? value.slab_cache_count
+	                               : NA_SYSTEM_SLAB_CACHE_CAPACITY;
+	for (std::uint32_t index = 0; index < status->slab_cache_count; ++index) {
+		const auto &source = value.slab_caches[index];
+		auto &destination = status->slab_caches[index];
+		for (std::uint32_t name_index = 0; name_index < sizeof(destination.name); ++name_index)
+			destination.name[name_index] = static_cast<char>(source.name[name_index]);
+		destination.object_size = source.object_size;
+		destination.active_objects = source.active_objects;
+		destination.total_objects = source.total_objects;
+		destination.empty_slabs = source.empty_slabs;
+		destination.allocations = source.allocations;
+		destination.frees = source.frees;
+		destination.validity = source.validity;
+		destination.allocation_failures = source.allocation_failures;
+		destination.per_cpu_cache_objects = source.per_cpu_cache_objects;
+	}
+	status->dma_mapped_pages = value.dma_mapped_pages;
+	status->kernel_stack_pages = value.kernel_stack_pages;
+	status->ipc_calls = value.ipc_calls;
+	status->ipc_replies = value.ipc_replies;
+	status->ipc_sends = value.ipc_sends;
+	status->ipc_receives = value.ipc_receives;
+	status->ipc_bytes_copied = value.ipc_bytes_copied;
+	status->ipc_capabilities_transferred = value.ipc_capabilities_transferred;
+	status->ipc_failures = value.ipc_failures;
+	status->ipc_timeouts = value.ipc_timeouts;
+	status->kernel_heap_pages = value.kernel_heap_pages;
+	status->kernel_stack_owned_pages = value.kernel_stack_owned_pages;
+	status->page_table_pages = value.page_table_pages;
+	status->user_anonymous_owned_pages = value.user_anonymous_owned_pages;
+	status->shared_memory_owned_pages = value.shared_memory_owned_pages;
+	status->kernel_other_pages = value.kernel_other_pages;
+	status->dma_unique_pinned_pages = value.dma_unique_pinned_pages;
+	return 0;
+}
+
+extern "C" int naos_system_status_cpus_get(
+    na_handle_t handle, na_handle_t buffer, uint64_t buffer_size, na_system_cpu_list_t *list
+) {
+	if (list == nullptr)
+		return EFAULT;
+	if (list->struct_size != sizeof(*list) || list->version != NA_SYSTEM_CPU_LIST_API_VERSION
+	    || list->count != 0 || list->required_bytes != 0)
+		return EINVAL;
+	if (handle == NA_HANDLE_INVALID || buffer == NA_HANDLE_INVALID || buffer_size == 0)
+		return EBADF;
+
+	native_wire_buffer wire_buffer;
+	if (wire_buffer.bytes == nullptr)
+		return ENOMEM;
+	auto *wire = wire_buffer.bytes;
+	constexpr auto wire_capacity = native_wire_buffer::capacity;
+	na_handle_t invocation = NA_HANDLE_INVALID;
+	na_result_frame_t result{};
+	naos::system::SystemStatus::read_cpus_request request{};
+	request.size = buffer_size;
+	request.buffer.value = 0;
+	naos::system::SystemStatus::read_cpus_response response{};
+	na_resource_disposition_t disposition{};
+	disposition.handle = buffer;
+	disposition.operation = NA_RESOURCE_DUPLICATE;
+	disposition.scope = NA_SCOPE_MEMORY_OBJECT;
+	auto transport = make_transport();
+	const auto client = naos::system::SystemStatus::SystemStatusClient(transport.async(), handle);
+	const auto submit_status =
+	    client.submit_read_cpus(request, &disposition, 1, &invocation, wire, wire_capacity);
+	if (submit_status != NA_STATUS_OK)
+		return status_errno(submit_status);
+
+	int error = wait_service_invocation(invocation);
+	if (error != 0) {
+		_na_handle_close(invocation);
+		return error;
+	}
+	const auto take_status =
+	    client.take_read_cpus(invocation, response, wire, wire_capacity, nullptr, 0, result);
+	_na_handle_close(invocation);
+	if (take_status != NA_STATUS_OK)
+		return status_errno(take_status);
+	if ((error = result_errno(result)) != 0)
+		return error;
+	if (result.actual_resources != 0 || response.required_bytes % sizeof(na_cpu_status_t) != 0
+	    || response.count > buffer_size / sizeof(na_cpu_status_t))
+		return EPROTO;
+
+	list->count = response.count;
+	list->required_bytes = response.required_bytes;
+	list->sample_sequence = response.sample_sequence;
+	list->sample_time_ns = response.sample_time_ns;
+	list->clock_domain = response.clock_domain;
+	if (response.required_bytes > buffer_size
+	    || response.count * sizeof(na_cpu_status_t) != response.required_bytes)
+		return EOVERFLOW;
 	return 0;
 }
 
@@ -3744,6 +3883,8 @@ extern "C" int naos_process_status_get(
 	const auto &value = response.value;
 	status->sample_sequence = value.sample_sequence;
 	status->sample_time_us = value.sample_time_us;
+	status->sample_time_ns = value.sample_time_ns;
+	status->clock_domain = value.clock_domain;
 	status->page_size = value.page_size;
 	status->pid = value.pid;
 	status->parent_pid = value.parent_pid;
@@ -3764,6 +3905,14 @@ extern "C" int naos_process_status_get(
 	status->peak_rss_pages = value.peak_rss_pages;
 	status->user_time_us = value.user_time_us;
 	status->system_time_us = value.system_time_us;
+	status->instance_id = value.instance_id;
+	status->start_time_ns = value.start_time_ns;
+	status->capability_count = value.capability_count;
+	status->context_switches = value.context_switches;
+	status->voluntary_context_switches = value.voluntary_context_switches;
+	status->involuntary_context_switches = value.involuntary_context_switches;
+	status->ipc_calls = value.ipc_calls;
+	status->validity = value.validity;
 	status->name_bytes = value.name_bytes;
 	status->name_required_bytes = value.name_required_bytes;
 	if (value.name_required_bytes > name_buffer_size || value.name_bytes > name_buffer_size
@@ -3882,7 +4031,7 @@ extern "C" int naos_process_thread_list_get(
 		return status_errno(take_status);
 	if ((error = result_errno(result)) != 0)
 		return error;
-	if (result.actual_resources != 0 || response.threads.count > NA_SYSTEM_PROCESS_LIST_CAPACITY)
+	if (result.actual_resources != 0 || response.threads.count > NA_SYSTEM_THREAD_LIST_CAPACITY)
 		return EPROTO;
 	for (std::uint32_t i = 0; i < response.threads.count; i++) {
 		const auto &value = response.threads.data[i];
@@ -3897,6 +4046,21 @@ extern "C" int naos_process_thread_list_get(
 		entry.dynamic_priority = value.dynamic_priority;
 		entry.user_time_us = value.user_time_us;
 		entry.system_time_us = value.system_time_us;
+		entry.cpu_affinity_mask = value.cpu_affinity_mask;
+		entry.runnable_time_ns = value.runnable_time_ns;
+		entry.blocked_time_ns = value.blocked_time_ns;
+		entry.context_switches = value.context_switches;
+		entry.voluntary_context_switches = value.voluntary_context_switches;
+		entry.involuntary_context_switches = value.involuntary_context_switches;
+		entry.wait_reason = value.wait_reason;
+		entry.validity = value.validity;
+		entry.page_faults = value.page_faults;
+		entry.syscalls = value.syscalls;
+		entry.ipc_calls = value.ipc_calls;
+		entry.wakeups = value.wakeups;
+		entry.preemptions = value.preemptions;
+		entry.migrations_in = value.migrations_in;
+		entry.migrations_out = value.migrations_out;
 		entry.name = nullptr;
 		entry.name_bytes = value.name_bytes;
 		if (value.name_bytes != 0) {
@@ -3910,6 +4074,9 @@ extern "C" int naos_process_thread_list_get(
 	list->next_after_tid = response.next_after_tid;
 	list->name_bytes = response.name_bytes;
 	list->name_required_bytes = response.name_required_bytes;
+	list->sample_sequence = response.sample_sequence;
+	list->sample_time_ns = response.sample_time_ns;
+	list->clock_domain = response.clock_domain;
 	if (response.name_required_bytes > name_buffer_size || response.name_bytes > name_buffer_size
 	    || response.name_bytes != response.name_required_bytes) {
 		for (std::uint32_t i = 0; i < list->count; i++)
@@ -4182,7 +4349,8 @@ int native_call_with_resources(
     uint64_t request_bytes,
     na_resource_disposition_t *dispositions,
     uint64_t disposition_count,
-    call_result &result
+    call_result &result,
+    const struct timespec *deadline
 ) {
 	result = {};
 	if (request_bytes > NA_CHANNEL_MAX_MESSAGE_BYTES)
@@ -4205,7 +4373,7 @@ int native_call_with_resources(
 	}
 	if (status != NA_STATUS_OK)
 		return status_errno(status);
-	const int wait_error = wait_service_invocation(invocation);
+	const int wait_error = wait_service_invocation(invocation, deadline);
 	if (wait_error != 0) {
 		(void)_na_invocation_cancel(invocation);
 		(void)_na_handle_close(invocation);
@@ -5527,6 +5695,74 @@ int stream_writev_call(
 	}
 	destroy_result(result);
 	return error;
+}
+
+int query_process_io(na_handle_t process, uint64_t &read_bytes, uint64_t &write_bytes) {
+	read_bytes = 0;
+	write_bytes = 0;
+	struct timespec deadline{};
+	if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
+		return errno != 0 ? errno : EIO;
+	deadline.tv_sec++;
+	constexpr uint64_t vfs_inspect_right = UINT64_C(1)
+	                                       << 20; // Vfs.vfs_inspect from the IDL rights table.
+	constexpr uint64_t process_io_accounted = UINT64_C(1); // ProcessIoMetricsValidity.ACCOUNTED.
+	static constexpr na_uuid_t vfs_protocol_uuid = {
+	    {148, 253, 75, 34, 82, 143, 73, 231, 144, 126, 66, 138, 217, 10, 234, 158}
+	};
+	na_handle_t vfs = NA_HANDLE_INVALID;
+	int error = service_connect_versioned_with_deadline(
+	    NAOS_SERVICE_VFS_ADMIN,
+	    &vfs_protocol_uuid,
+	    NA_PROTOCOL_RIGHT_INVOKE | vfs_inspect_right,
+	    NAOIDL_VFS_REVISION,
+	    0,
+	    &vfs,
+	    &deadline
+	);
+	if (error != 0)
+		return error;
+
+	uint8_t request_wire[sizeof(uint32_t)]{};
+	naos::canonical::writer request_writer(request_wire, sizeof(request_wire));
+	request_writer.put_u32(0);
+	na_resource_disposition_t child{};
+	child.handle = process;
+	child.operation = NA_RESOURCE_DUPLICATE;
+	child.scope = NA_SCOPE_PROCESS;
+	call_result result{};
+	error = native_call_with_resources(
+	    vfs,
+	    NA_METHOD_VFS_GET_PROCESS_IO,
+	    request_wire,
+	    sizeof(request_wire),
+	    &child,
+	    1,
+	    result,
+	    &deadline
+	);
+	(void)_na_handle_close(vfs);
+	if (error != 0)
+		return error;
+
+	if (result.resource_count != 0 || result.byte_count != 3 * sizeof(uint64_t)
+	    || result.bytes == nullptr) {
+		destroy_result(result);
+		return EIO;
+	}
+	naos::canonical::reader response_reader(result.bytes, result.byte_count);
+	const uint64_t validity = response_reader.get_u64();
+	const uint64_t received_read_bytes = response_reader.get_u64();
+	const uint64_t received_write_bytes = response_reader.get_u64();
+	if (!response_reader.good() || response_reader.offset() != result.byte_count
+	    || (validity & process_io_accounted) == 0) {
+		destroy_result(result);
+		return EIO;
+	}
+	read_bytes = received_read_bytes;
+	write_bytes = received_write_bytes;
+	destroy_result(result);
+	return 0;
 }
 
 } // namespace naos_native
@@ -7039,9 +7275,11 @@ int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *cons
 	frame.service_directory = naos_native::service_directory;
 	frame.inherited_fds = reinterpret_cast<uint64_t>(naos_native::exec_inherited_fd_buffer);
 	frame.inherited_fd_count = naos_native::capture_exec_inherited_fds(executable_fd);
-	frame.close_on_exec_handles = reinterpret_cast<uint64_t>(naos_native::exec_close_on_exec_handle_buffer);
+	frame.close_on_exec_handles =
+	    reinterpret_cast<uint64_t>(naos_native::exec_close_on_exec_handle_buffer);
 	frame.close_on_exec_count = naos_native::capture_exec_close_on_exec_handles(
-	    executable_fd, frame.root_directory, frame.current_directory, frame.service_directory);
+	    executable_fd, frame.root_directory, frame.current_directory, frame.service_directory
+	);
 	const int64_t status = _na_process_exec(&frame);
 	_na_handle_close(executable);
 	(void)close_executable();
@@ -7061,6 +7299,7 @@ Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusage *r
 
 	naos_native::call_result result;
 	int error = 0;
+	const bool needs_waited_io_handle = pid <= 0 && ru != nullptr;
 	if (pid > 0) {
 		naos::system::Process::wait_request request{};
 		request.flags = flags;
@@ -7069,6 +7308,17 @@ Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusage *r
 		    NA_METHOD_PROCESS_WAIT,
 		    request,
 		    naos::system::Process::encode_wait_request,
+		    result
+		);
+	} else if (needs_waited_io_handle) {
+		naos::system::Process::wait_children_with_process_io_request request{};
+		request.pid = pid;
+		request.flags = flags;
+		error = naos_native::encoded_native_call(
+		    process,
+		    NA_METHOD_PROCESS_WAIT_CHILDREN_WITH_PROCESS_IO,
+		    request,
+		    naos::system::Process::encode_wait_children_with_process_io_request,
 		    result
 		);
 	} else {
@@ -7083,41 +7333,64 @@ Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusage *r
 		    result
 		);
 	}
-	_na_handle_close(process);
-	if (error != 0)
+	if (error != 0) {
+		(void)_na_handle_close(process);
 		return error;
+	}
 	naos::system::Process::wait_response response{};
 	bool decoded = false;
+	uint64_t waited_process_resource = 0;
+	auto copy_children_response = [&](const auto &children) {
+		response.status = children.status;
+		response.pid = children.pid;
+		response.user_time_us = children.user_time_us;
+		response.system_time_us = children.system_time_us;
+		response.page_faults = children.page_faults;
+		response.peak_rss_pages = children.peak_rss_pages;
+		response.page_size = children.page_size;
+		response.user_stack_pages = children.user_stack_pages;
+		response.signals_delivered = children.signals_delivered;
+		response.voluntary_context_switches = children.voluntary_context_switches;
+		response.involuntary_context_switches = children.involuntary_context_switches;
+		response.text_pages = children.text_pages;
+		response.resident_pages = children.resident_pages;
+	};
 	if (pid > 0) {
 		decoded =
 		    naos::system::Process::decode_wait_response(result.bytes, result.byte_count, response);
+	} else if (needs_waited_io_handle) {
+		naos::system::Process::wait_children_with_process_io_response children{};
+		decoded = naos::system::Process::decode_wait_children_with_process_io_response(
+		    result.bytes, result.byte_count, children
+		);
+		if (decoded) {
+			copy_children_response(children);
+			waited_process_resource = children.waited_process.value;
+		}
 	} else {
 		naos::system::Process::wait_children_response children{};
 		decoded = naos::system::Process::decode_wait_children_response(
 		    result.bytes, result.byte_count, children
 		);
-		if (decoded) {
-			response.status = children.status;
-			response.pid = children.pid;
-			response.user_time_us = children.user_time_us;
-			response.system_time_us = children.system_time_us;
-			response.page_faults = children.page_faults;
-			response.peak_rss_pages = children.peak_rss_pages;
-			response.page_size = children.page_size;
-			response.user_stack_pages = children.user_stack_pages;
-			response.file_inputs = children.file_inputs;
-			response.file_outputs = children.file_outputs;
-			response.signals_delivered = children.signals_delivered;
-			response.voluntary_context_switches = children.voluntary_context_switches;
-			response.involuntary_context_switches = children.involuntary_context_switches;
-			response.text_pages = children.text_pages;
-			response.resident_pages = children.resident_pages;
-		}
+		if (decoded)
+			copy_children_response(children);
 	}
-	if (!decoded || result.resource_count != 0) {
+	const bool expects_waited_process_resource = needs_waited_io_handle;
+	if (!decoded
+	    || (expects_waited_process_resource
+	            ? result.resource_count != 1 || waited_process_resource >= result.resource_count
+				: result.resource_count != 0)) {
 		naos_native::destroy_result(result);
+		(void)_na_handle_close(process);
 		return EIO;
 	}
+	uint64_t file_input_bytes = 0;
+	uint64_t file_output_bytes = 0;
+	const na_handle_t io_process =
+	    expects_waited_process_resource ? result.resources[waited_process_resource] : process;
+	if (response.pid > 0 && ru != nullptr)
+		(void)naos_native::query_process_io(io_process, file_input_bytes, file_output_bytes);
+	(void)_na_handle_close(process);
 	if (status)
 		*status = static_cast<int>(response.status);
 	if (ret_pid)
@@ -7142,8 +7415,14 @@ Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusage *r
 			ru->ru_ixrss = static_cast<long>((response.text_pages * response.page_size) / 1024);
 			ru->ru_idrss = static_cast<long>((response.resident_pages * response.page_size) / 1024);
 		}
-		ru->ru_inblock = static_cast<long>(response.file_inputs);
-		ru->ru_oublock = static_cast<long>(response.file_outputs);
+		const uint64_t input_blocks = file_input_bytes / 512;
+		const uint64_t output_blocks = file_output_bytes / 512;
+		ru->ru_inblock = input_blocks > static_cast<uint64_t>(LONG_MAX)
+		                     ? LONG_MAX
+		                     : static_cast<long>(input_blocks);
+		ru->ru_oublock = output_blocks > static_cast<uint64_t>(LONG_MAX)
+		                     ? LONG_MAX
+		                     : static_cast<long>(output_blocks);
 		ru->ru_nsignals = static_cast<long>(response.signals_delivered);
 		ru->ru_nvcsw = static_cast<long>(response.voluntary_context_switches);
 		ru->ru_nivcsw = static_cast<long>(response.involuntary_context_switches);

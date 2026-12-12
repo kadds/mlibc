@@ -43,6 +43,10 @@ naos_idl_sources = [
 	naos_idl_source_dir / 'terminal_slave.naidl',
 	naos_idl_source_dir / 'vfs.naidl',
 ]
+naos_idl_fragments = [
+	naos_idl_source_dir / 'fragments/memory_status.naidl',
+	naos_idl_source_dir / 'fragments/stat.naidl',
+]
 naos_idl_templates = [
 	naos_idl_template_dir / 'client.hpp.htt',
 	naos_idl_template_dir / 'disposition_validator.hpp.htt',
@@ -61,7 +65,7 @@ naos_system_idl = custom_target('naos-system-idl',
 	output: 'system_uapi.h',
 	command: [naos_idl_compiler, naos_idl_script,
 		'generate-system', naos_idl_source_dir, naos_generated_dir, naos_generated_index, '@OUTPUT@'],
-	depend_files: naos_idl_sources + naos_idl_templates + [naos_idl_script],
+	depend_files: naos_idl_sources + naos_idl_fragments + naos_idl_templates + [naos_idl_script],
 	build_by_default: true,
 )
 naos_generated_include_dirs = include_directories('.')
