@@ -5,7 +5,6 @@ endif
 libc_sources += files(
 	'generic/arpa-inet.cpp',
 	'generic/dirent.cpp',
-	'generic/dlfcn.cpp',
 	'generic/fcntl.cpp',
 	'generic/ftw.cpp',
 	'generic/grp.cpp',
@@ -186,3 +185,7 @@ if not no_headers
 	)
 endif
 
+
+if host_machine.system() != 'naos'
+	libc_sources += files('generic/dlfcn.cpp')
+endif

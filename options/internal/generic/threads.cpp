@@ -12,6 +12,8 @@
 #include <mlibc/time-helpers.hpp>
 
 extern "C" Tcb *__rtld_allocateTcb();
+extern "C" bool __naos_loader_retain_dso(void *, uintptr_t *) __attribute__((weak));
+extern "C" void __naos_loader_release_dso(uintptr_t) __attribute__((weak));
 
 namespace {
 
@@ -45,13 +47,33 @@ void destroy_tcb(Tcb *tcb) {
 
 } // namespace
 
-extern "C" int __cxa_thread_atexit_impl(void (*function)(void *), void *argument,
-		void *dso_symbol) {
+extern "C" int
+__cxa_thread_atexit_impl(void (*function)(void *), void *argument, void *dso_symbol) {
+	if (!function)
+		return -1;
+	uintptr_t loader_cookie = 0;
+	uintptr_t code_cookie = 0;
+	if (__naos_loader_retain_dso) {
+		if (dso_symbol && !__naos_loader_retain_dso(dso_symbol, &loader_cookie))
+			return -1;
+		if (!__naos_loader_retain_dso(reinterpret_cast<void *>(function), &code_cookie)) {
+			__naos_loader_release_dso(loader_cookie);
+			return -1;
+		}
+	}
 	auto self = mlibc::get_current_tcb();
 	auto handler = frg::construct<Tcb::CxaThreadExitHandler>(getAllocator());
+	if (!handler) {
+		if (__naos_loader_release_dso) {
+			__naos_loader_release_dso(loader_cookie);
+			__naos_loader_release_dso(code_cookie);
+		}
+		return -1;
+	}
 	handler->function = function;
 	handler->argument = argument;
-	handler->dsoSymbol = dso_symbol;
+	handler->loaderCookie = loader_cookie;
+	handler->codeCookie = code_cookie;
 	handler->next = self->cxaThreadExitHandlers;
 	self->cxaThreadExitHandlers = handler;
 	return 0;
@@ -70,6 +92,10 @@ void run_thread_local_destructors() {
 		auto handler = self->cxaThreadExitHandlers;
 		self->cxaThreadExitHandlers = handler->next;
 		handler->function(handler->argument);
+		if (__naos_loader_release_dso) {
+			__naos_loader_release_dso(handler->loaderCookie);
+			__naos_loader_release_dso(handler->codeCookie);
+		}
 		frg::destruct(getAllocator(), handler);
 	}
 }

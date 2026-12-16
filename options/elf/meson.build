@@ -1,6 +1,5 @@
 libc_sources += files(
 	'generic/startup.cpp',
-	'generic/phdr.cpp',
 )
 
 if not no_headers
@@ -8,4 +7,8 @@ if not no_headers
 		'include/elf.h',
 		'include/link.h',
 	)
+endif
+
+if host_machine.system() != 'naos'
+	libc_sources += files('generic/phdr.cpp')
 endif

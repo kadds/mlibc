@@ -3,12 +3,15 @@ sysdep_supported_options = {
 }
 
 rtld_sources += files(
-	'generic/generic.cpp'
+	'generic/generic.cpp',
+	'x86_64/signals.S'
 )
 
 libc_sources += files(
 	'generic/generic.cpp',
-	'generic/entry.cpp'
+	'generic/entry.cpp',
+	'generic/loader.cpp',
+	'x86_64/signals.S'
 )
 
 if not no_headers
@@ -61,6 +64,7 @@ if not no_headers
 	)
 	install_headers(
 		'../../../../include/naos/framebuffer.h',
+		'../../../../src/usr/rust/naos-sys/include/naos/loader.h',
 		subdir: 'naos'
 	)
 	install_headers(

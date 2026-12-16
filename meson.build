@@ -386,6 +386,8 @@ elif host_machine.system() == 'naos'
 	libc_include_dirs += naos_generated_include_dirs
 	rtld_include_dirs += include_directories('../../include')
 	libc_include_dirs += include_directories('../../include')
+	rtld_include_dirs += include_directories('../../src/usr/rust/naos-sys/include')
+	libc_include_dirs += include_directories('../../src/usr/rust/naos-sys/include')
 	subdir('sysdeps/naos')
 	rtld_sources += naos_system_idl
 	libc_sources += naos_system_idl

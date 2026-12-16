@@ -39,6 +39,7 @@
 #include <naos/generated/system/TerminalSlave_client.hpp>
 #include <naos/generated/system_uapi.h>
 #include <naos/libnao.hpp>
+#include <naos/loader.h>
 #include <naos/outcome.hpp>
 #include <naos/service_directory.hpp>
 #include <naos/syscall.h>
@@ -63,6 +64,8 @@ static_assert(offsetof(Tcb, didExit) == offsetof(naos_tls_abi_v1_t, did_exit));
 static_assert(offsetof(Tcb, stackCanary) == offsetof(naos_tls_abi_v1_t, stack_canary));
 static_assert(offsetof(Tcb, cancelBits) == offsetof(naos_tls_abi_v1_t, cancel_bits));
 static_assert(sizeof(Tcb::cancelBits) == sizeof(uint32_t));
+
+extern "C" void __mlibc_signal_restore(void);
 
 #define SYS_CALL(index, name)                                                                      \
 	__asm__(".globl " #name " \n\t "                                                               \
@@ -138,11 +141,6 @@ int naos_syscall_error(int64_t status) {
 		return EIO;
 	return status < 0 ? static_cast<int>(-status) : static_cast<int>(status);
 }
-
-// NaOS does not yet have a user-space signal trampoline. Keep the registered
-// actions so libc callers can query and restore them, while the kernel still
-// applies its default signal behavior.
-struct sigaction naos_signal_actions[NSIG] = {};
 
 } // namespace
 
@@ -257,6 +255,7 @@ SYS_CALL(11, _s_tcb_set)
 SYS_CALL(12, _s_fork)
 SYS_CALL(13, _s_clone)
 SYS_CALL(14, _s_yield)
+SYS_CALL(52, _s_sigaction)
 
 SYS_CALL(15, _s_brk)
 SYS_CALL(16, _s_sbrk)
@@ -347,6 +346,7 @@ thread_local uint8_t *request_scratch = nullptr;
 thread_local uint64_t request_scratch_capacity = 0;
 thread_local uint8_t *result_scratch = nullptr;
 thread_local uint64_t result_scratch_capacity = 0;
+thread_local Tcb *pending_thread_exit_tcb = nullptr;
 
 // Grow-only bulk payload region. A memory object the client owns, created on
 // first use and enlarged in place when a transfer needs a bigger window so the
@@ -604,6 +604,10 @@ bool bootstrapped = false;
 volatile uint32_t fd_lock = 0;
 
 int ensure_bootstrap();
+const na_process_start_v1_t *process_start_snapshot();
+bool loader_thread_event(uint32_t, void *);
+bool loader_begin_fork();
+void loader_finish_fork(bool);
 int terminal_job_control_for(na_handle_t endpoint, bool master, na_handle_t &job_control);
 int terminal_clone_binding(
     na_handle_t endpoint,
@@ -870,6 +874,42 @@ int materialize_file(na_handle_t file, na_handle_t &memory_object) {
 	}
 	destroy_result(result);
 	return naos_syscall_error(_na_memory_create(size, NA_MEMORY_FLAG_READ_ONLY, &memory_object));
+}
+
+int snapshot_file(
+	na_handle_t file, na_handle_t &image, naos_loader_source_identity_t *identity = nullptr
+) {
+	image = NA_HANDLE_INVALID;
+	naos::system::File::materialize_request request{};
+	call_result result{};
+	const int error = encoded_native_call(
+	    file,
+	    NA_METHOD_FILE_MATERIALIZE,
+	    request,
+	    naos::system::File::encode_materialize_request,
+	    result
+	);
+	naos::system::File::materialize_response response{};
+	if (error != 0) {
+		destroy_result(result);
+		return error;
+	}
+	if (!naos::system::File::decode_materialize_response(result.bytes, result.byte_count, response)
+	    || result.resource_count != 1 || response.object.value != 0 || response.length == 0
+	    || response.length > NA_MEMORY_OBJECT_MAX_BYTES) {
+		destroy_result(result);
+		return EIO;
+	}
+	image = result.resources[0];
+	result.resources[0] = NA_HANDLE_INVALID;
+	if (identity != nullptr) {
+		identity->kind = NAOS_LOADER_SOURCE_FILESYSTEM_FILE;
+		identity->device = response.device;
+		identity->inode = response.inode;
+		identity->generation = response.generation;
+	}
+	destroy_result(result);
+	return image != NA_HANDLE_INVALID ? 0 : EIO;
 }
 
 void reset_after_fork() {
@@ -1232,7 +1272,23 @@ int ensure_bootstrap() {
 	frame.struct_size = sizeof(frame);
 	frame.inherited_fds = reinterpret_cast<uint64_t>(bootstrap_inherited_fd_buffer);
 	frame.inherited_fd_capacity = max_fds;
-	auto status = _na_bootstrap(&frame);
+	auto status = static_cast<na_status_t>(NA_STATUS_OK);
+	if (auto start = process_start_snapshot()) {
+		if ((start->flags & NA_PROCESS_START_FLAG_EXEC) != 0) {
+			status = _na_bootstrap(&frame);
+		} else {
+			if (start->flags & NA_PROCESS_START_FLAG_EARLY_SERVICE)
+				frame.flags = NA_BOOTSTRAP_FLAG_EARLY_SERVICE;
+			frame.root_directory = start->root_directory;
+			frame.current_directory = start->current_directory;
+			frame.service_directory = start->service_directory;
+			frame.stdin_stream = start->stdin_stream;
+			frame.stdout_stream = start->stdout_stream;
+			frame.stderr_stream = start->stderr_stream;
+		}
+	} else {
+		status = _na_bootstrap(&frame);
+	}
 	// Kernel-launched early modules deliberately have no root/cwd in their
 	// first bootstrap. Retry with the explicit flag after the normal
 	// channel-backed request reports NOT_SUPPORTED; ordinary spawned children
@@ -4666,6 +4722,45 @@ int start_process_capability(na_handle_t process) {
 	return 0;
 }
 
+int loader_snapshot_path(
+    const char *path, na_handle_t &image, naos_loader_source_identity_t &identity
+) {
+	if (const int bootstrap_error = ensure_bootstrap(); bootstrap_error)
+		return bootstrap_error;
+	if (path == nullptr)
+		return EFAULT;
+	identity = {};
+	if (strchr(path, '/') == nullptr) {
+		constexpr char prefix[] = "naos://service/boot/module/";
+		constexpr size_t prefix_size = sizeof(prefix) - 1;
+		constexpr size_t max_token_size = 15;
+		// A bare SONAME may resolve to a boot-published system module.
+		auto token_size = strnlen(path, NAOS_LOADER_MAX_NAME + 1);
+		if (token_size == 0 || token_size > NAOS_LOADER_MAX_NAME)
+			return EINVAL;
+		if (token_size > 3 && memcmp(path + token_size - 3, ".so", 3) == 0)
+			token_size -= 3;
+		if (token_size == 0 || token_size > max_token_size)
+			return ENOENT;
+		char uri[prefix_size + max_token_size + 1];
+		memcpy(uri, prefix, prefix_size);
+		memcpy(uri + prefix_size, path, token_size);
+		uri[prefix_size + token_size] = '\0';
+		return naos_service_resolve(uri, &image);
+	}
+	int fd = -1;
+	const int opened = open_path(path, O_RDONLY, 0, &fd);
+	if (opened)
+		return opened;
+	const auto file = handle_for_fd(fd);
+	naos_loader_source_identity_t source{};
+	const int status = snapshot_file(file, image, &source);
+	(void)close_fd(fd);
+	if (status == 0)
+		identity = source;
+	return status;
+}
+
 int native_spawn_stdio_internal(
     pid_t *pid,
     const char *path,
@@ -4694,7 +4789,6 @@ int native_spawn_stdio_internal(
 	}
 	const auto source = handle_for_fd(executable_fd);
 	na_handle_t executable = NA_HANDLE_INVALID;
-	const na_handle_t pager = source;
 	auto close_executable = [&] {
 		if (executable_fd < 0)
 			return 0;
@@ -4702,9 +4796,8 @@ int native_spawn_stdio_internal(
 		executable_fd = -1;
 		return status;
 	};
-	// Keep the executable shape in a read-only MemoryObject and pass the File
-	// client separately as its lazy pager.
-	const int materialize_error = materialize_file(source, executable);
+	// The executable is an immutable snapshot; the kernel receives no path or pager.
+	const int materialize_error = snapshot_file(source, executable);
 	if (materialize_error != 0) {
 		const int close_error = close_executable();
 		if (close_error != 0)
@@ -4786,7 +4879,6 @@ int native_spawn_stdio_internal(
 	// it must not change the kernel handoff ordering.
 	spawn.flags = NA_PROCESS_SPAWN_DEFERRED_START;
 	spawn.executable = executable;
-	spawn.pager = pager;
 	spawn.bootstrap_endpoint = child_endpoint;
 	spawn.path = reinterpret_cast<uint64_t>(path);
 	spawn.argv = reinterpret_cast<uint64_t>(argv);
@@ -7172,7 +7264,10 @@ int Sysdeps<Sleep>::operator()(time_t *secs, long *nanos) {
 }
 
 int Sysdeps<Fork>::operator()(pid_t *child) {
+	if (!naos_native::loader_begin_fork())
+		return EBUSY;
 	int ret = _s_fork();
+	naos_native::loader_finish_fork(ret == 0);
 	*child = ret;
 	if (ret < 0) {
 		return naos_syscall_error(ret);
@@ -7220,20 +7315,46 @@ void Sysdeps<PrepareStackCleanup>::operator()(
 }
 
 [[noreturn]] void Sysdeps<ThreadExit>::operator()() {
+	Tcb *retired_tcb = naos_native::pending_thread_exit_tcb;
+	naos_native::pending_thread_exit_tcb = nullptr;
+	naos_native::loader_thread_event(NAOS_RUNTIME_THREAD_EXIT, __builtin_thread_pointer());
+	if (retired_tcb != nullptr) {
+		// A detached thread cannot free the TCB that still backs %fs:0: the
+		// allocator checks the current TID while releasing that allocation.
+		// Keep a minimal TCB on this non-returning syscall frame until the
+		// kernel switches away, then reap the real TCB under the same TID.
+		Tcb exit_tcb{};
+		exit_tcb.selfPointer = &exit_tcb;
+		exit_tcb.tid = retired_tcb->tid;
+		if (mlibc::sysdep<::TcbSet>(&exit_tcb) == 0)
+			destroyTcb(retired_tcb);
+	}
 	_s_exit_thread(0);
 	__builtin_unreachable();
 }
 
 int Sysdeps<Clone>::operator()(void *tcb, pid_t *pid_out, void *stack) {
+	if (!naos_native::loader_thread_event(NAOS_RUNTIME_THREAD_PREPARE, tcb))
+		return EAGAIN;
 	int ret = _s_clone(reinterpret_cast<void *>(__mlibc_naos_thread_entry), stack, tcb);
-	if (ret < 0)
+	if (ret < 0) {
+		naos_native::loader_thread_event(NAOS_RUNTIME_THREAD_CANCEL, tcb);
 		return naos_syscall_error(ret);
+	}
 
 	*pid_out = ret;
 	return 0;
 }
 
-void Sysdeps<TcbDestroy>::operator()(void *tcb) { destroyTcb(static_cast<Tcb *>(tcb)); }
+void Sysdeps<TcbDestroy>::operator()(void *tcb) {
+	if (__builtin_thread_pointer() == tcb) {
+		if (!naos_native::loader_thread_event(NAOS_RUNTIME_THREAD_EXIT, tcb))
+			return;
+		naos_native::pending_thread_exit_tcb = static_cast<Tcb *>(tcb);
+		return;
+	}
+	destroyTcb(static_cast<Tcb *>(tcb));
+}
 
 int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *const envp[]) {
 	int executable_fd = -1;
@@ -7243,7 +7364,6 @@ int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *cons
 
 	const auto source = naos_native::handle_for_fd(executable_fd);
 	na_handle_t executable = NA_HANDLE_INVALID;
-	const na_handle_t pager = source;
 	auto close_executable = [&] {
 		if (executable_fd < 0)
 			return 0;
@@ -7251,9 +7371,7 @@ int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *cons
 		executable_fd = -1;
 		return status;
 	};
-	// Keep the executable shape in a read-only MemoryObject and pass the File
-	// client separately as its lazy pager.
-	const int materialize_error = naos_native::materialize_file(source, executable);
+	const int materialize_error = naos_native::snapshot_file(source, executable);
 	if (materialize_error != 0) {
 		const int close_error = close_executable();
 		if (close_error != 0)
@@ -7264,7 +7382,6 @@ int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *cons
 	na_process_exec_frame_t frame{};
 	frame.struct_size = sizeof(frame);
 	frame.executable = executable;
-	frame.pager = pager;
 	frame.path = reinterpret_cast<uint64_t>(path);
 	frame.argv = reinterpret_cast<uint64_t>(argv);
 	frame.envp = reinterpret_cast<uint64_t>(envp);
@@ -8091,12 +8208,37 @@ int Sysdeps<Dup2>::operator()(int fd, int flags, int newfd) {
 }
 
 int Sysdeps<Sigprocmask>::operator()(int how, const sigset_t *set, sigset_t *retrieve) {
-	uint64_t valid = 0;
-	uint64_t block = set ? static_cast<uint64_t>(*set) : 0;
-	uint64_t ignore = 0;
-	int ret = _s_sigmask(how, &valid, &block, &ignore);
+	constexpr int sigopt_get = 1;
+	constexpr int sigopt_set = 2;
+	constexpr int sigopt_or = 3;
+	constexpr int sigopt_and = 4;
+	uint64_t block = set ? static_cast<uint64_t>(*set) << 1 : 0;
+	uint64_t old_block = 0;
+	int option = sigopt_get;
+	if (set) {
+		switch (how) {
+			case SIG_SETMASK:
+				option = sigopt_set;
+				break;
+			case SIG_BLOCK:
+				option = sigopt_or;
+				break;
+			case SIG_UNBLOCK:
+				option = sigopt_and;
+				block = ~block;
+				break;
+			default:
+				return EINVAL;
+		}
+	}
+	if (retrieve && set) {
+		int get_ret = _s_sigmask(sigopt_get, nullptr, &old_block, nullptr);
+		if (get_ret != 0)
+			return naos_syscall_error(get_ret);
+	}
+	int ret = _s_sigmask(option, nullptr, &block, nullptr);
 	if (ret == 0 && retrieve)
-		*retrieve = static_cast<sigset_t>(block);
+		*retrieve = static_cast<sigset_t>((set ? old_block : block) >> 1);
 	return naos_syscall_error(ret);
 }
 
@@ -8105,32 +8247,26 @@ Sysdeps<Sigaction>::operator()(int signum, const struct sigaction *act, struct s
 	if (signum <= 0 || signum >= NSIG || signum >= 64 || signum == SIGKILL || signum == SIGSTOP)
 		return EINVAL;
 
-	if (oldact)
-		*oldact = naos_signal_actions[signum];
-	if (!act)
-		return 0;
-
-	const uint64_t bit = 1ULL << signum;
-	na_signal_mask_t valid = 0;
-	na_signal_mask_t block = 0;
-	na_signal_mask_t ignore = 0;
-	if (int e = _s_sigmask(SIGOPT_GET, &valid, &block, &ignore); e != 0)
-		return naos_syscall_error(e);
-
-	if (act->sa_handler == SIG_DFL) {
-		valid &= ~bit;
-		ignore &= ~bit;
-	} else {
-		valid |= bit;
-		if (act->sa_handler == SIG_IGN)
-			ignore |= bit;
-		else
-			ignore &= ~bit;
+	na_signal_action_t native_action{};
+	na_signal_action_t native_old_action{};
+	if (act) {
+		native_action.handler = reinterpret_cast<uintptr_t>(act->sa_handler);
+		native_action.restorer = reinterpret_cast<uintptr_t>(act->sa_restorer);
+		if (native_action.handler > 1 && native_action.restorer == 0)
+			native_action.restorer = reinterpret_cast<uintptr_t>(&__mlibc_signal_restore);
+		native_action.mask = static_cast<uint64_t>(act->sa_mask) << 1;
+		native_action.flags = static_cast<uint32_t>(act->sa_flags | SA_RESTORER);
 	}
-	if (int e = _s_sigmask(SIGOPT_SET, &valid, &block, &ignore); e != 0)
-		return naos_syscall_error(e);
-
-	naos_signal_actions[signum] = *act;
+	const int error =
+	    _s_sigaction(signum, act ? &native_action : nullptr, oldact ? &native_old_action : nullptr);
+	if (error != 0)
+		return naos_syscall_error(error);
+	if (oldact) {
+		oldact->sa_handler = reinterpret_cast<__sighandler>(native_old_action.handler);
+		oldact->sa_restorer = reinterpret_cast<void (*)(void)>(native_old_action.restorer);
+		oldact->sa_mask = static_cast<sigset_t>(native_old_action.mask >> 1);
+		oldact->sa_flags = static_cast<int>(native_old_action.flags);
+	}
 	return 0;
 }
 
@@ -8230,6 +8366,8 @@ extern "C" [[noreturn]] void __mlibc_naos_thread_entry(void *raw_context) {
 	while (!__atomic_load_n(&tcb->tid, __ATOMIC_RELAXED))
 		mlibc::sysdep<::FutexWait>(&tcb->tid, 0, nullptr);
 
+	if (!mlibc::naos_native::loader_thread_event(NAOS_RUNTIME_THREAD_START, tcb))
+		mlibc::thread_exit({.voidPtr = nullptr});
 	__atomic_fetch_or(&tcb->cancelBits, 1, __ATOMIC_RELAXED);
 	tcb->invokeThreadFunc(entry, user_arg);
 	mlibc::thread_exit(tcb->returnValue);

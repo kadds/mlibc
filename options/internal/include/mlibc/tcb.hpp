@@ -147,7 +147,8 @@ struct Tcb {
 	struct CxaThreadExitHandler {
 		void (*function)(void *);
 		void *argument;
-		void *dsoSymbol;
+		uintptr_t loaderCookie;
+		uintptr_t codeCookie;
 		CxaThreadExitHandler *next;
 	};
 
