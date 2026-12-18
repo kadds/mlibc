@@ -4616,6 +4616,30 @@ int open_path_at(na_handle_t directory, const char *path, int flags, mode_t mode
 		return ttyd_open_pty_slave(number, flags, fd);
 	}
 
+	// Open the parent directory before a mutating open. For a mounted
+	// filesystem this obtains its native Directory endpoint, so namespace
+	// mutation callbacks can run while the caller waits for the operation.
+	if ((flags & (O_CREAT | O_TRUNC)) != 0 && path_length != 0 && path[path_length - 1] != '/') {
+		const char *slash = strrchr(path, '/');
+		if (slash != nullptr) {
+			char parent[4096];
+			const size_t parent_length = slash == path ? 1 : static_cast<size_t>(slash - path);
+			memcpy(parent, path, parent_length);
+			parent[parent_length] = 0;
+			int parent_fd = -1;
+			const int parent_error =
+			    open_path_at(directory, parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, &parent_fd);
+			if (parent_error != 0)
+				return parent_error;
+			const int open_error =
+			    open_path_at(handle_for_fd(parent_fd), slash + 1, flags, mode, fd);
+			const int close_error = close_fd(parent_fd);
+			if (open_error == 0 && close_error != 0)
+				close_fd(*fd);
+			return open_error != 0 ? open_error : close_error;
+		}
+	}
+
 	uint64_t open_mode = 0;
 	switch (flags & O_ACCMODE) {
 		case O_WRONLY:
