@@ -1,5 +1,8 @@
 sysdep_supported_options = {
 	'posix': true,
+	'linux-timerfd': true,
+	'linux-signalfd': true,
+	'linux-eventfd': true,
 }
 
 rtld_sources += files(
@@ -57,6 +60,10 @@ if not no_headers
 		'include/abi-bits/utmpx.h',
 		subdir: 'abi-bits',
 		follow_symlinks: true
+	)
+	install_headers(
+		'include/sys/pidfd.h',
+		subdir: 'sys'
 	)
 	install_headers(
 		'include/naos/fcntl.h',

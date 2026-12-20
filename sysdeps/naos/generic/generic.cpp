@@ -23,8 +23,16 @@
 #include <naos/abi.h>
 #include <naos/canonical.hpp>
 #include <naos/generated/system/Directory.hpp>
+#include <naos/generated/system/EntropySource.hpp>
 #include <naos/generated/system/File.hpp>
+#include <naos/generated/system/FifoManager.hpp>
+#include <naos/generated/system/MemoryObject.hpp>
 #include <naos/generated/system/Process.hpp>
+#include <naos/generated/system/PseudoDevice.hpp>
+#include <naos/generated/system/RtcClock.hpp>
+#include <naos/generated/system/SharedMemoryManager.hpp>
+#include <naos/generated/system/UnixSocketListener.hpp>
+#include <naos/generated/system/UnixSocketManager.hpp>
 #include <naos/generated/system/Process_client.hpp>
 #include <naos/generated/system/ServiceDirectory_client.hpp>
 #include <naos/generated/system/Stream.hpp>
@@ -50,10 +58,20 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/eventfd.h>
+#include <sys/file.h>
+#include <sys/pidfd.h>
 #include <sys/resource.h>
+#include <sys/signalfd.h>
+#include <sys/timerfd.h>
 #include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/un.h>
 #include <sys/uio.h>
 #include <termios.h>
+#include <time.h>
 
 static_assert(sizeof(naos_tls_abi_v1_t) == 0x38);
 static_assert(offsetof(Tcb, selfPointer) == offsetof(naos_tls_abi_v1_t, self_pointer));
@@ -119,6 +137,16 @@ SYS_CALL(42, _na_process_spawn)
 SYS_CALL(43, _na_pipe_create)
 SYS_CALL(44, _na_memory_create)
 SYS_CALL(46, _na_memory_protect)
+SYS_CALL(54, _na_eventfd_create)
+SYS_CALL(55, _na_eventfd_read)
+SYS_CALL(56, _na_eventfd_write)
+SYS_CALL(57, _na_timerfd_create)
+SYS_CALL(58, _na_timerfd_settime)
+SYS_CALL(59, _na_timerfd_gettime)
+SYS_CALL(60, _na_timerfd_read)
+SYS_CALL(61, _na_signalfd_create)
+SYS_CALL(62, _na_signalfd_read)
+SYS_CALL(63, _na_memory_resize)
 
 #define OPEN_MODE_READ 1
 #define OPEN_MODE_WRITE 2
@@ -288,7 +316,18 @@ enum class descriptor_kind : uint8_t {
 	stream,
 	file,
 	terminal,
+	eventfd,
+	timerfd,
+	signalfd,
+	pidfd,
+	pseudo,
+	entropy,
+	rtc,
+	memory,
+	socket,
 };
+
+struct socket_stream_buffer;
 
 struct fd_slot {
 	na_handle_t handle = NA_HANDLE_INVALID;
@@ -302,6 +341,19 @@ struct fd_slot {
 	int pty_number = -1;
 	na_terminal_locator_t pty_locator{};
 	bool has_pty_locator = false;
+	// Type-specific metadata: pseudo kind, socket type or pid.
+	uint32_t aux = 0;
+	// O_RDWR FIFO descriptors keep the write end here, `handle` is read.
+	na_handle_t write_handle = NA_HANDLE_INVALID;
+	bool fifo = false;
+	socket_stream_buffer *socket_buffer = nullptr;
+};
+
+struct socket_stream_buffer {
+	uint8_t *data = nullptr;
+	size_t length = 0;
+	size_t offset = 0;
+	uint32_t refs = 1;
 };
 
 struct call_result {
@@ -609,6 +661,7 @@ bool loader_thread_event(uint32_t, void *);
 bool loader_begin_fork();
 void loader_finish_fork(bool);
 int terminal_job_control_for(na_handle_t endpoint, bool master, na_handle_t &job_control);
+int terminal_attach_controlling(na_handle_t job_control);
 int terminal_clone_binding(
     na_handle_t endpoint,
     bool master,
@@ -619,6 +672,35 @@ int terminal_clone_binding(
 int terminal_get_status_flags(const fd_slot &slot, int &flags);
 int terminal_set_status_flags(const fd_slot &slot, int flags);
 int update_status_flags(int fd, int flags);
+int allocate_fd_with_kind(
+    na_handle_t handle,
+    int flags,
+    int fd_flags,
+    descriptor_kind kind,
+    uint32_t aux = 0,
+    na_handle_t write_handle = NA_HANDLE_INVALID,
+    bool fifo = false
+);
+void socket_buffer_retain(socket_stream_buffer *buffer);
+void socket_buffer_release(socket_stream_buffer *buffer);
+int pseudo_ensure_kind(int fd, uint32_t &kind);
+int pseudo_read_local(uint32_t kind, void *buf, size_t count, ssize_t *out);
+int pseudo_write_local(uint32_t kind, const void *buf, size_t count, ssize_t *out);
+int entropy_fill(na_handle_t handle, void *buf, size_t count);
+int rtc_ioctl_call(na_handle_t handle, unsigned long request, void *argument, int *result);
+int virtual_path_stat(const char *path, struct stat *st, bool &handled);
+int virtual_path_open(const char *path, int flags, mode_t mode, int *fd, bool &handled);
+int fifo_stat_path(const char *path, struct stat *st, bool &handled);
+int fifo_open_special(const char *path, int flags, int *fd, bool &handled);
+int fifo_mkfifo_path(int dirfd, const char *path, mode_t mode);
+int fifo_unlink_path(int dirfd, const char *path, bool &handled);
+int memory_object_fstat(na_handle_t handle, struct stat *st);
+int memory_object_truncate(na_handle_t handle, size_t size);
+int shm_unlink_path(const char *name);
+int fill_fd_stat_public(const fd_slot &slot, struct stat *st);
+int file_flock_call(na_handle_t handle, uint32_t operation, uint32_t flags);
+int socket_send_impl(int fd, const fd_slot &slot, const void *buf, size_t count, int flags, ssize_t *written);
+int socket_recv_impl(int fd, const fd_slot &slot, void *buf, size_t count, int flags, ssize_t *read);
 
 void lock_fds() {
 	while (__atomic_exchange_n(&fd_lock, 1, __ATOMIC_ACQUIRE))
@@ -1221,6 +1303,8 @@ int status_errno(uint64_t status) {
 			return EALREADY;
 		case NA_STATUS_NOT_SUPPORTED:
 			return ENOTSUP;
+		case NA_STATUS_INTERRUPTED:
+			return EINTR;
 		default:
 			return EIO;
 	}
@@ -1249,7 +1333,27 @@ descriptor_kind descriptor_kind_for_handle(na_handle_t handle, bool terminal) {
 		return descriptor_kind::terminal;
 	na_handle_info_t info{};
 	info.struct_size = sizeof(info);
-	if (_na_handle_get_info(handle, &info) == NA_STATUS_OK && info.scope == NA_SCOPE_FILE)
+	if (_na_handle_get_info(handle, &info) != NA_STATUS_OK)
+		return descriptor_kind::stream;
+	if (info.binding == NA_BINDING_EVENTFD)
+		return descriptor_kind::eventfd;
+	if (info.binding == NA_BINDING_TIMERFD)
+		return descriptor_kind::timerfd;
+	if (info.binding == NA_BINDING_SIGNALFD)
+		return descriptor_kind::signalfd;
+	if (info.binding == NA_BINDING_RAW_CHANNEL_END)
+		return descriptor_kind::socket;
+	if (info.binding == NA_BINDING_MEMORY_OBJECT || info.scope == NA_SCOPE_MEMORY_OBJECT)
+		return descriptor_kind::memory;
+	if (info.scope == NA_SCOPE_PSEUDO_DEVICE)
+		return descriptor_kind::pseudo;
+	if (info.scope == NA_SCOPE_ENTROPY_SOURCE)
+		return descriptor_kind::entropy;
+	if (info.scope == NA_SCOPE_RTC_CLOCK)
+		return descriptor_kind::rtc;
+	if (info.scope == NA_SCOPE_PROCESS && info.binding == NA_BINDING_KERNEL_VIEW)
+		return descriptor_kind::pidfd;
+	if (info.scope == NA_SCOPE_FILE)
 		return descriptor_kind::file;
 	return descriptor_kind::stream;
 }
@@ -1262,7 +1366,9 @@ bool handle_is_sharable_binding(na_handle_t handle) {
 	info.struct_size = sizeof(info);
 	if (_na_handle_get_info(handle, &info) != NA_STATUS_OK)
 		return false;
-	return info.scope == NA_SCOPE_FILE || info.scope == NA_SCOPE_DIRECTORY;
+	return info.scope == NA_SCOPE_FILE || info.scope == NA_SCOPE_DIRECTORY
+	    || info.scope == NA_SCOPE_PSEUDO_DEVICE || info.scope == NA_SCOPE_ENTROPY_SOURCE
+	    || info.scope == NA_SCOPE_RTC_CLOCK || info.scope == NA_SCOPE_MEMORY_OBJECT;
 }
 
 int ensure_bootstrap() {
@@ -1332,6 +1438,8 @@ int ensure_bootstrap() {
 			    terminal_job_control_for(frame.stdin_stream, master, stdin_job_control);
 			if (error != 0)
 				return EIO;
+			if (!master && stdin_job_control != NA_HANDLE_INVALID)
+				(void)terminal_attach_controlling(stdin_job_control);
 		}
 		if (frame.stdout_stream == frame.stdin_stream) {
 			stdout_job_control = stdin_job_control;
@@ -1666,6 +1774,8 @@ int close_fd(int fd) {
 	}
 	const auto handle = fd_slots[fd].handle;
 	const auto job_control = fd_slots[fd].job_control;
+	const auto write_handle = fd_slots[fd].write_handle;
+	const auto socket_buffer = fd_slots[fd].socket_buffer;
 	const bool terminal = fd_slots[fd].terminal;
 	fd_slots[fd] = {};
 	bool close_handle = true;
@@ -1686,8 +1796,11 @@ int close_fd(int fd) {
 	}
 	unlock_fds();
 	const auto close_status = close_handle ? status_errno(_na_handle_close(handle)) : 0;
+	if (write_handle != NA_HANDLE_INVALID && write_handle != handle)
+		(void)_na_handle_close(write_handle);
 	if (close_job_control && job_control != NA_HANDLE_INVALID)
 		(void)_na_handle_close(job_control);
+	socket_buffer_release(socket_buffer);
 	return close_status;
 }
 
@@ -1707,6 +1820,10 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 	const int source_pty_number = fd_slots[fd].pty_number;
 	const auto source_pty_locator = fd_slots[fd].pty_locator;
 	const bool source_has_pty_locator = fd_slots[fd].has_pty_locator;
+	const uint32_t source_aux = fd_slots[fd].aux;
+	const na_handle_t source_write_handle = fd_slots[fd].write_handle;
+	const bool source_fifo = fd_slots[fd].fifo;
+	auto *source_socket_buffer = fd_slots[fd].socket_buffer;
 	// Classify under the lock: File/Directory descriptors share the native
 	// handle via runtime refcounting; terminals share by convention; other
 	// scopes keep kernel duplicates.
@@ -1715,6 +1832,7 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 
 	na_handle_t duplicate = NA_HANDLE_INVALID;
 	na_handle_t job_duplicate = NA_HANDLE_INVALID;
+	na_handle_t write_duplicate = NA_HANDLE_INVALID;
 	bool shared_handle = false;
 	if (source_terminal) {
 		// POSIX dup shares the same open-description within one process.
@@ -1735,8 +1853,9 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 		}
 	} else {
 		const auto status = _na_handle_duplicate(source, 0, &duplicate);
-		if (status != NA_STATUS_OK)
-			return -status_errno(status);
+		if (status != NA_STATUS_OK) {
+				return -status_errno(status);
+		}
 	}
 	// Release this descriptor's claim on a shared handle (closes only with
 	// the last owner); no-op for terminals.
@@ -1758,6 +1877,16 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 			return -status_errno(job_status);
 		}
 	}
+	if (source_write_handle != NA_HANDLE_INVALID) {
+		const auto write_status = _na_handle_duplicate(source_write_handle, 0, &write_duplicate);
+		if (write_status != NA_STATUS_OK) {
+			discard_duplicate();
+			if (job_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(job_duplicate);
+			return -status_errno(write_status);
+		}
+	}
+	socket_buffer_retain(source_socket_buffer);
 
 	if (requested_fd >= 0) {
 		if (requested_fd >= max_fds || requested_fd == fd) {
@@ -1768,6 +1897,8 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 		lock_fds();
 		const auto old = fd_slots[requested_fd].handle;
 		const auto old_job = fd_slots[requested_fd].job_control;
+		const auto old_write = fd_slots[requested_fd].write_handle;
+		auto *old_socket_buffer = fd_slots[requested_fd].socket_buffer;
 		const bool old_terminal = fd_slots[requested_fd].terminal;
 		fd_slots[requested_fd] = {
 		    duplicate,
@@ -1782,6 +1913,10 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 		};
 		fd_slots[requested_fd].pty_locator = source_pty_locator;
 		fd_slots[requested_fd].has_pty_locator = source_has_pty_locator;
+		fd_slots[requested_fd].aux = source_aux;
+		fd_slots[requested_fd].write_handle = write_duplicate;
+		fd_slots[requested_fd].fifo = source_fifo;
+		fd_slots[requested_fd].socket_buffer = source_socket_buffer;
 		bool close_old = old != NA_HANDLE_INVALID;
 		bool close_old_job = old_job != NA_HANDLE_INVALID;
 		if (old_terminal) {
@@ -1799,8 +1934,11 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 		unlock_fds();
 		if (close_old)
 			_na_handle_close(old);
+		if (old_write != NA_HANDLE_INVALID && old_write != old)
+			_na_handle_close(old_write);
 		if (close_old_job)
 			_na_handle_close(old_job);
+		socket_buffer_release(old_socket_buffer);
 		return requested_fd;
 	}
 
@@ -1812,14 +1950,18 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 			discard_duplicate();
 		return -EMFILE;
 	}
+	lock_fds();
+	fd_slots[new_fd].aux = source_aux;
+	fd_slots[new_fd].write_handle = write_duplicate;
+	fd_slots[new_fd].fifo = source_fifo;
+	fd_slots[new_fd].socket_buffer = source_socket_buffer;
 	if (source_terminal) {
-		lock_fds();
 		fd_slots[new_fd].tostop = source_tostop;
 		fd_slots[new_fd].pty_number = source_pty_number;
 		fd_slots[new_fd].pty_locator = source_pty_locator;
 		fd_slots[new_fd].has_pty_locator = source_has_pty_locator;
-		unlock_fds();
 	}
+	unlock_fds();
 	return new_fd;
 }
 
@@ -1841,11 +1983,16 @@ int duplicate_fd_min(int fd, int minimum, int new_fd_flags) {
 	const int source_pty_number = fd_slots[fd].pty_number;
 	const auto source_pty_locator = fd_slots[fd].pty_locator;
 	const bool source_has_pty_locator = fd_slots[fd].has_pty_locator;
+	const uint32_t source_aux = fd_slots[fd].aux;
+	const na_handle_t source_write_handle = fd_slots[fd].write_handle;
+	const bool source_fifo = fd_slots[fd].fifo;
+	auto *source_socket_buffer = fd_slots[fd].socket_buffer;
 	const bool source_sharable = !source_terminal && handle_is_sharable_binding(source);
 	unlock_fds();
 
 	na_handle_t duplicate = NA_HANDLE_INVALID;
 	na_handle_t job_duplicate = NA_HANDLE_INVALID;
+	na_handle_t write_duplicate = NA_HANDLE_INVALID;
 	bool shared_handle = false;
 	if (source_terminal) {
 		duplicate = source;
@@ -1880,6 +2027,16 @@ int duplicate_fd_min(int fd, int minimum, int new_fd_flags) {
 			return -status_errno(job_status);
 		}
 	}
+	if (source_write_handle != NA_HANDLE_INVALID) {
+		const auto write_status = _na_handle_duplicate(source_write_handle, 0, &write_duplicate);
+		if (write_status != NA_STATUS_OK) {
+			discard_duplicate();
+			if (job_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(job_duplicate);
+			return -status_errno(write_status);
+		}
+	}
+	socket_buffer_retain(source_socket_buffer);
 	lock_fds();
 	int new_fd = -1;
 	for (int candidate = minimum < 3 ? 3 : minimum; candidate < max_fds; candidate++) {
@@ -1897,6 +2054,10 @@ int duplicate_fd_min(int fd, int minimum, int new_fd_flags) {
 			};
 			fd_slots[candidate].pty_locator = source_pty_locator;
 			fd_slots[candidate].has_pty_locator = source_has_pty_locator;
+			fd_slots[candidate].aux = source_aux;
+			fd_slots[candidate].write_handle = write_duplicate;
+			fd_slots[candidate].fifo = source_fifo;
+			fd_slots[candidate].socket_buffer = source_socket_buffer;
 			new_fd = candidate;
 			break;
 		}
@@ -1904,6 +2065,11 @@ int duplicate_fd_min(int fd, int minimum, int new_fd_flags) {
 	unlock_fds();
 	if (new_fd < 0) {
 		discard_duplicate();
+		if (write_duplicate != NA_HANDLE_INVALID)
+			_na_handle_close(write_duplicate);
+		if (job_duplicate != NA_HANDLE_INVALID)
+			_na_handle_close(job_duplicate);
+		socket_buffer_release(source_socket_buffer);
 		return -EMFILE;
 	}
 	return new_fd;
@@ -2059,6 +2225,38 @@ int terminal_job_control_for(na_handle_t endpoint, bool master, na_handle_t &job
 		return error;
 	return status == NA_STATUS_OK && job_control != NA_HANDLE_INVALID ? 0 : status_errno(status);
 }
+
+int terminal_attach_controlling(na_handle_t job_control) {
+	if (job_control == NA_HANDLE_INVALID)
+		return EBADF;
+	uint8_t wire[64] = {};
+	na_handle_t invocation = NA_HANDLE_INVALID;
+	na_result_frame_t frame = {};
+	auto transport = make_transport();
+	auto client = naos::system::TerminalJobControl::TerminalJobControlClient(
+	    transport.async(), job_control
+	);
+	naos::system::TerminalJobControl::attach_request request{};
+	request.force = 0;
+	int error = 0;
+	na_status_t status = client.submit_attach(request, nullptr, 0, &invocation, wire, sizeof(wire));
+	if (status == NA_STATUS_OK)
+		error = wait_service_invocation(invocation);
+	if (error == 0) {
+		naos::system::TerminalJobControl::attach_response response{};
+		status = client.take_attach(
+		    invocation, response, wire, sizeof(wire), nullptr, 0, frame
+		);
+		if (status == NA_STATUS_OK && result_errno(frame) != 0)
+			error = result_errno(frame);
+	}
+	if (invocation != NA_HANDLE_INVALID)
+		_na_handle_close(invocation);
+	if (error != 0)
+		return error;
+	return status == NA_STATUS_OK ? 0 : status_errno(status);
+}
+
 
 int terminal_clone_binding(
     na_handle_t endpoint,
@@ -4498,6 +4696,995 @@ void destroy_result(call_result &result) {
 	result = {};
 }
 
+
+void socket_buffer_retain(socket_stream_buffer *buffer) {
+	if (buffer == nullptr)
+		return;
+	__atomic_fetch_add(&buffer->refs, 1, __ATOMIC_RELAXED);
+}
+
+void socket_buffer_release(socket_stream_buffer *buffer) {
+	if (buffer == nullptr)
+		return;
+	if (__atomic_sub_fetch(&buffer->refs, 1, __ATOMIC_ACQ_REL) != 0)
+		return;
+	if (buffer->data != nullptr)
+		getAllocator().deallocate(buffer->data, 65536);
+	getAllocator().deallocate(buffer, sizeof(socket_stream_buffer));
+}
+
+int allocate_fd_with_kind(
+    na_handle_t handle,
+    int flags,
+    int fd_flags,
+    descriptor_kind kind,
+    uint32_t aux,
+    na_handle_t write_handle,
+    bool fifo
+) {
+	const int fd = allocate_fd(handle, flags, fd_flags);
+	if (fd < 0)
+		return -1;
+	lock_fds();
+	fd_slots[fd].kind = kind;
+	fd_slots[fd].aux = aux;
+	fd_slots[fd].write_handle = write_handle;
+	fd_slots[fd].fifo = fifo;
+	unlock_fds();
+	return fd;
+}
+
+static int connect_named_service(
+    const char *uri,
+    const na_uuid_t *uuid,
+    uint64_t revision,
+    uint64_t features,
+    na_handle_t &handle
+) {
+	handle = NA_HANDLE_INVALID;
+	return service_connect_versioned_with_deadline(
+	    uri,
+	    uuid,
+	    NA_PROTOCOL_RIGHT_INVOKE,
+	    revision,
+	    features,
+	    &handle,
+	    nullptr
+	);
+}
+
+static int pseudo_describe(na_handle_t handle, uint32_t &kind) {
+	naos::system::PseudoDevice::describe_request request{};
+	call_result result;
+	const int error = encoded_native_call(
+	    handle,
+	    NA_METHOD_PSEUDO_DEVICE_DESCRIBE,
+	    request,
+	    naos::system::PseudoDevice::encode_describe_request,
+	    result
+	);
+	if (error != 0)
+		return error;
+	naos::system::PseudoDevice::describe_response response{};
+	const bool decoded = naos::system::PseudoDevice::decode_describe_response(
+	    result.bytes, result.byte_count, response
+	);
+	destroy_result(result);
+	if (!decoded || response.kind < 1 || response.kind > 3)
+		return EIO;
+	kind = response.kind;
+	return 0;
+}
+
+int pseudo_ensure_kind(int fd, uint32_t &kind) {
+	na_handle_t handle = NA_HANDLE_INVALID;
+	uint32_t cached = 0;
+	lock_fds();
+	if (fd < 0 || fd >= max_fds || fd_slots[fd].kind != descriptor_kind::pseudo) {
+		unlock_fds();
+		return EBADF;
+	}
+	handle = fd_slots[fd].handle;
+	cached = fd_slots[fd].aux;
+	unlock_fds();
+	if (cached != 0) {
+		kind = cached;
+		return 0;
+	}
+	uint32_t resolved = 0;
+	const int error = pseudo_describe(handle, resolved);
+	if (error != 0)
+		return error;
+	lock_fds();
+	if (fd >= 0 && fd < max_fds && fd_slots[fd].kind == descriptor_kind::pseudo
+	    && fd_slots[fd].handle == handle)
+		fd_slots[fd].aux = resolved;
+	unlock_fds();
+	kind = resolved;
+	return 0;
+}
+
+int pseudo_read_local(uint32_t kind, void *buf, size_t count, ssize_t *out) {
+	if (out == nullptr)
+		return EFAULT;
+	if (kind == 1) { // null
+		*out = 0;
+		return 0;
+	}
+	if (count != 0 && buf == nullptr)
+		return EFAULT;
+	if (count != 0)
+		memset(buf, 0, count);
+	*out = static_cast<ssize_t>(count);
+	return 0;
+}
+
+int pseudo_write_local(uint32_t kind, const void *buf, size_t count, ssize_t *out) {
+	if (out == nullptr)
+		return EFAULT;
+	(void)buf;
+	if (kind == 3) // full
+		return count == 0 ? (*out = 0, 0) : ENOSPC;
+	*out = static_cast<ssize_t>(count);
+	return 0;
+}
+
+static uint8_t entropy_cache[4096];
+static size_t entropy_cache_offset = 0;
+static size_t entropy_cache_length = 0;
+static int64_t entropy_cache_pid = -1;
+static volatile uint32_t entropy_cache_lock = 0;
+
+static void entropy_cache_lock_acquire() {
+	while (__atomic_exchange_n(&entropy_cache_lock, 1, __ATOMIC_ACQUIRE))
+		__asm__ volatile("pause");
+}
+static void entropy_cache_lock_release() {
+	__atomic_store_n(&entropy_cache_lock, 0, __ATOMIC_RELEASE);
+}
+
+static int entropy_read_rpc(na_handle_t handle, void *dst, size_t count) {
+	if (count > 65536)
+		count = 65536;
+	if (count == 0)
+		return 0;
+	naos::system::EntropySource::read_request request{};
+	request.size = count;
+	na_resource_disposition_t disposition{};
+	uint64_t window = 0;
+	const int region_error = prepare_bulk_region(count, disposition, window);
+	if (region_error != 0)
+		return region_error;
+	request.buffer.value = 0;
+	call_result result;
+	const int error = encoded_native_call_with_resources(
+	    handle,
+	    NA_METHOD_ENTROPY_SOURCE_READ,
+	    request,
+	    naos::system::EntropySource::encode_read_request,
+	    &disposition,
+	    1,
+	    result
+	);
+	if (error != 0)
+		return error;
+	naos::system::EntropySource::read_response response{};
+	if (!naos::system::EntropySource::decode_read_response(
+	        result.bytes, result.byte_count, response
+	    )
+	    || response.count > count) {
+		destroy_result(result);
+		return EIO;
+	}
+	if (response.count != 0)
+		memcpy(dst, thread_bulk_region.address, response.count);
+	destroy_result(result);
+	return response.count == count ? 0 : EIO;
+}
+
+int entropy_fill(na_handle_t handle, void *buf, size_t count) {
+	if (count == 0)
+		return 0;
+	if (buf == nullptr)
+		return EFAULT;
+	const int64_t pid = _s_current_pid();
+	if (count >= 4096) {
+		size_t done = 0;
+		while (done < count) {
+			const size_t chunk = (count - done > 65536) ? 65536 : (count - done);
+			const int error =
+			    entropy_read_rpc(handle, static_cast<uint8_t *>(buf) + done, chunk);
+			if (error != 0)
+				return error;
+			done += chunk;
+		}
+		return 0;
+	}
+	entropy_cache_lock_acquire();
+	if (entropy_cache_pid != pid) {
+		entropy_cache_offset = 0;
+		entropy_cache_length = 0;
+		entropy_cache_pid = pid;
+	}
+	size_t done = 0;
+	while (done < count) {
+		if (entropy_cache_offset == entropy_cache_length) {
+			const int error = entropy_read_rpc(
+			    handle, entropy_cache, sizeof(entropy_cache)
+			);
+			if (error != 0) {
+				entropy_cache_lock_release();
+				return error;
+			}
+			entropy_cache_offset = 0;
+			entropy_cache_length = sizeof(entropy_cache);
+		}
+		const size_t available = entropy_cache_length - entropy_cache_offset;
+		const size_t take = available < (count - done) ? available : (count - done);
+		memcpy(static_cast<uint8_t *>(buf) + done, entropy_cache + entropy_cache_offset, take);
+		entropy_cache_offset += take;
+		done += take;
+	}
+	entropy_cache_lock_release();
+	return 0;
+}
+
+int rtc_ioctl_call(na_handle_t handle, unsigned long request, void *argument, int *result) {
+	constexpr unsigned long rtc_rd_time = 0x80247009UL;
+	constexpr unsigned long rtc_set_time = 0x4024700aUL;
+	if (request != rtc_rd_time && request != rtc_set_time)
+		return ENOTTY;
+	if (argument == nullptr)
+		return EFAULT;
+	auto *tm = static_cast<struct tm *>(argument);
+	if (request == rtc_rd_time) {
+		naos::system::RtcClock::read_time_request req{};
+		call_result call_result{};
+		const int error = encoded_native_call(
+		    handle,
+		    NA_METHOD_RTC_CLOCK_READ_TIME,
+		    req,
+		    naos::system::RtcClock::encode_read_time_request,
+		    call_result
+		);
+		if (error != 0)
+			return error;
+		naos::system::RtcClock::read_time_response response{};
+		const bool decoded = naos::system::RtcClock::decode_read_time_response(
+		    call_result.bytes, call_result.byte_count, response
+		);
+		destroy_result(call_result);
+		if (!decoded)
+			return EIO;
+		(void)tm;
+		tm->tm_year = response.time.year - 1900;
+		tm->tm_mon = response.time.month - 1;
+		tm->tm_mday = response.time.day;
+		tm->tm_hour = response.time.hour;
+		tm->tm_min = response.time.minute;
+		tm->tm_sec = response.time.second;
+		tm->tm_wday = response.time.weekday;
+		tm->tm_yday = 0;
+		tm->tm_isdst = 0;
+		if (result)
+			*result = 0;
+		return 0;
+	}
+	naos::system::RtcClock::set_time_request req{};
+	req.time.year = static_cast<uint16_t>(tm->tm_year + 1900);
+	req.time.month = static_cast<uint8_t>(tm->tm_mon + 1);
+	req.time.day = static_cast<uint8_t>(tm->tm_mday);
+	req.time.hour = static_cast<uint8_t>(tm->tm_hour);
+	req.time.minute = static_cast<uint8_t>(tm->tm_min);
+	req.time.second = static_cast<uint8_t>(tm->tm_sec);
+	req.time.weekday = static_cast<uint8_t>(tm->tm_wday < 0 ? 0 : tm->tm_wday);
+	call_result call_result{};
+	const int error = encoded_native_call(
+	    handle,
+	    NA_METHOD_RTC_CLOCK_SET_TIME,
+	    req,
+	    naos::system::RtcClock::encode_set_time_request,
+	    call_result
+	);
+	destroy_result(call_result);
+	if (error == 0 && result)
+		*result = 0;
+	return error;
+}
+
+int memory_object_fstat(na_handle_t handle, struct stat *st) {
+	if (st == nullptr)
+		return EFAULT;
+	naos::system::MemoryObject::get_info_request request{};
+	call_result result;
+	const int error = encoded_native_call(
+	    handle,
+	    NA_METHOD_MEMORY_OBJECT_GET_INFO,
+	    request,
+	    naos::system::MemoryObject::encode_get_info_request,
+	    result
+	);
+	if (error != 0)
+		return error;
+	naos::system::MemoryObject::get_info_response response{};
+	const bool decoded = naos::system::MemoryObject::decode_get_info_response(
+	    result.bytes, result.byte_count, response
+	);
+	destroy_result(result);
+	if (!decoded)
+		return EIO;
+	na_handle_info_t info{};
+	info.struct_size = sizeof(info);
+	(void)_na_handle_get_info(handle, &info);
+	*st = {};
+	st->st_ino = static_cast<ino_t>(info.object_id);
+	st->st_mode = S_IFREG | 0666;
+	st->st_nlink = 1;
+	st->st_size = static_cast<off_t>(response.size);
+	st->st_blksize = 4096;
+	st->st_blocks = static_cast<blkcnt_t>((response.size + 511) / 512);
+	return 0;
+}
+
+int memory_object_truncate(na_handle_t handle, size_t size) {
+	const auto status = _na_memory_resize(handle, static_cast<uint64_t>(size));
+	return status_errno(status);
+}
+
+static int shm_open_handle(
+    const char *name, int flags, uint32_t mode, na_handle_t &object, uint64_t &size
+) {
+	object = NA_HANDLE_INVALID;
+	na_handle_t manager = NA_HANDLE_INVALID;
+	int error = connect_named_service(
+	    "naos://system/shm",
+	    &naos::system::SharedMemoryManager::protocol_uuid,
+	    naos::system::SharedMemoryManager::revision,
+	    naos::system::SharedMemoryManager::features,
+	    manager
+	);
+	if (error != 0)
+		return error;
+	naos::system::SharedMemoryManager::open_request request{};
+	const size_t length = strlen(name);
+	if (length > 256) {
+		_na_handle_close(manager);
+		return ENAMETOOLONG;
+	}
+	request.name = {reinterpret_cast<const uint8_t *>(name), static_cast<uint32_t>(length)};
+	request.open_flags = static_cast<uint32_t>(flags) & (O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC);
+	request.mode = mode;
+	call_result result;
+	error = encoded_native_call(
+	    manager,
+	    NA_METHOD_SHARED_MEMORY_MANAGER_OPEN,
+	    request,
+	    naos::system::SharedMemoryManager::encode_open_request,
+	    result
+	);
+	(void)_na_handle_close(manager);
+	if (error != 0)
+		return error;
+	naos::system::SharedMemoryManager::open_response response{};
+	if (!naos::system::SharedMemoryManager::decode_open_response(
+	        result.bytes, result.byte_count, response
+	    )
+	    || response.object.value >= result.resource_count) {
+		destroy_result(result);
+		return EIO;
+	}
+	object = result.resources[response.object.value];
+	result.resources[response.object.value] = NA_HANDLE_INVALID;
+	size = response.size;
+	destroy_result(result);
+	return 0;
+}
+
+static int shm_unlink_handle(const char *name) {
+	na_handle_t manager = NA_HANDLE_INVALID;
+	int error = connect_named_service(
+	    "naos://system/shm",
+	    &naos::system::SharedMemoryManager::protocol_uuid,
+	    naos::system::SharedMemoryManager::revision,
+	    naos::system::SharedMemoryManager::features,
+	    manager
+	);
+	if (error != 0)
+		return error;
+	naos::system::SharedMemoryManager::unlink_request request{};
+	const size_t length = strlen(name);
+	if (length > 256) {
+		_na_handle_close(manager);
+		return ENAMETOOLONG;
+	}
+	request.name = {reinterpret_cast<const uint8_t *>(name), static_cast<uint32_t>(length)};
+	call_result result;
+	error = encoded_native_call(
+	    manager,
+	    NA_METHOD_SHARED_MEMORY_MANAGER_UNLINK,
+	    request,
+	    naos::system::SharedMemoryManager::encode_unlink_request,
+	    result
+	);
+	(void)_na_handle_close(manager);
+	destroy_result(result);
+	return error;
+}
+
+int shm_unlink_path(const char *name) { return shm_unlink_handle(name); }
+
+static int fill_fd_stat(const fd_slot &slot, struct stat *st) {
+	if (slot.handle == NA_HANDLE_INVALID) {
+		if (slot.kind == descriptor_kind::socket) {
+			*st = {};
+			st->st_mode = S_IFSOCK | 0777;
+			st->st_nlink = 1;
+			st->st_blksize = 4096;
+			return 0;
+		}
+		return EBADF;
+	}
+	if (slot.kind == descriptor_kind::memory)
+		return memory_object_fstat(slot.handle, st);
+	na_handle_info_t info{};
+	info.struct_size = sizeof(info);
+	const bool info_ok = _na_handle_get_info(slot.handle, &info) == NA_STATUS_OK;
+	if (slot.kind == descriptor_kind::file
+	    || (info_ok && info.scope == NA_SCOPE_FILE)) {
+		naos::system::File::stat_request request{};
+		call_result result;
+		const int error = encoded_native_call(
+		    slot.handle,
+		    NA_METHOD_FILE_STAT,
+		    request,
+		    naos::system::File::encode_stat_request,
+		    result
+		);
+		if (error != 0)
+			return error;
+		const bool decoded = decode_stat(result.bytes, result.byte_count, *st);
+		destroy_result(result);
+		return decoded ? 0 : EIO;
+	}
+	if (info_ok && info.scope == NA_SCOPE_DIRECTORY) {
+		naos::system::Directory::stat_request request{};
+		call_result result;
+		const int error = encoded_native_call(
+		    slot.handle,
+		    NA_METHOD_DIRECTORY_STAT,
+		    request,
+		    naos::system::Directory::encode_stat_request,
+		    result
+		);
+		if (error != 0)
+			return error;
+		const bool decoded =
+		    decode_directory_stat(result.bytes, result.byte_count, *st);
+		destroy_result(result);
+		return decoded ? 0 : EIO;
+	}
+	*st = {};
+	if (slot.kind == descriptor_kind::socket)
+		st->st_mode = S_IFSOCK | 0777;
+	else if (slot.fifo)
+		st->st_mode = S_IFIFO | 0666;
+	else if (slot.kind == descriptor_kind::rtc)
+		st->st_mode = S_IFCHR | 0644;
+	else if (slot.kind == descriptor_kind::pseudo || slot.kind == descriptor_kind::entropy)
+		st->st_mode = S_IFCHR | 0666;
+	else
+		st->st_mode = S_IFCHR | 0666;
+	st->st_nlink = 1;
+	st->st_blksize = 4096;
+	if (info_ok)
+		st->st_ino = static_cast<ino_t>(info.object_id);
+	return 0;
+}
+
+int fill_fd_stat_public(const fd_slot &slot, struct stat *st) {
+	return fill_fd_stat(slot, st);
+}
+
+static int rtc_time_to_stat_name(const char *path, struct stat *st, bool &handled) {
+	const bool is_rtc = strcmp(path, "/dev/rtc") == 0 || strcmp(path, "/dev/rtc0") == 0;
+	if (is_rtc) {
+		*st = {};
+		st->st_mode = S_IFCHR | 0644;
+		st->st_nlink = 1;
+		st->st_blksize = 4096;
+		handled = true;
+		return 0;
+	}
+	handled = false;
+	return 0;
+}
+
+int virtual_path_stat(const char *path, struct stat *st, bool &handled) {
+	handled = false;
+	if (path == nullptr || st == nullptr)
+		return EFAULT;
+	const bool char_dev =
+	    strcmp(path, "/dev/null") == 0 || strcmp(path, "/dev/zero") == 0
+	    || strcmp(path, "/dev/full") == 0 || strcmp(path, "/dev/urandom") == 0
+	    || strcmp(path, "/dev/random") == 0 || strcmp(path, "/dev/rtc") == 0
+	    || strcmp(path, "/dev/rtc0") == 0;
+	if (char_dev) {
+		rtc_time_to_stat_name(path, st, handled);
+		if (!handled) {
+			*st = {};
+			st->st_mode = S_IFCHR | 0666;
+			st->st_nlink = 1;
+			st->st_blksize = 4096;
+			handled = true;
+		}
+		return 0;
+	}
+	if (strncmp(path, "/dev/shm/", 9) == 0) {
+		const char *name = path + 9;
+		if (name[0] == 0 || strchr(name, '/') != nullptr) {
+			handled = true;
+			return ENOENT;
+		}
+		na_handle_t object = NA_HANDLE_INVALID;
+		uint64_t size = 0;
+		const int error = shm_open_handle(name, O_RDONLY, 0, object, size);
+		handled = true;
+		if (error != 0)
+			return error;
+		const int stat_error = memory_object_fstat(object, st);
+		(void)_na_handle_close(object);
+		return stat_error;
+	}
+	if (strncmp(path, "/dev/fd/", 8) == 0) {
+		const char *cursor = path + 8;
+		if (*cursor == 0)
+			return ENOENT;
+		unsigned long number = 0;
+		for (; *cursor != 0; cursor++) {
+			if (*cursor < '0' || *cursor > '9')
+				return ENOENT;
+			number = number * 10 + static_cast<unsigned long>(*cursor - '0');
+			if (number >= static_cast<unsigned long>(max_fds))
+				return ENOENT;
+		}
+		const auto slot = slot_for_fd(static_cast<int>(number));
+		handled = true;
+		if (slot.handle == NA_HANDLE_INVALID && slot.kind != descriptor_kind::socket)
+			return EBADF;
+		return fill_fd_stat(slot, st);
+	}
+	return 0;
+}
+
+
+int virtual_path_open(const char *path, int flags, mode_t mode, int *fd, bool &handled) {
+	handled = false;
+	if (path == nullptr || fd == nullptr)
+		return EFAULT;
+	const char *device_name = nullptr;
+	const char *uri = nullptr;
+	const na_uuid_t *uuid = nullptr;
+	uint64_t revision = 0;
+	uint64_t features = 0;
+	descriptor_kind kind = descriptor_kind::pseudo;
+	uint32_t aux = 0;
+	if (strcmp(path, "/dev/null") == 0) {
+		device_name = "naos://system/dev/null";
+		uuid = &naos::system::PseudoDevice::protocol_uuid;
+		revision = naos::system::PseudoDevice::revision;
+		features = naos::system::PseudoDevice::features;
+		kind = descriptor_kind::pseudo;
+		aux = 1;
+	} else if (strcmp(path, "/dev/zero") == 0) {
+		device_name = "naos://system/dev/zero";
+		uuid = &naos::system::PseudoDevice::protocol_uuid;
+		revision = naos::system::PseudoDevice::revision;
+		features = naos::system::PseudoDevice::features;
+		kind = descriptor_kind::pseudo;
+		aux = 2;
+	} else if (strcmp(path, "/dev/full") == 0) {
+		device_name = "naos://system/dev/full";
+		uuid = &naos::system::PseudoDevice::protocol_uuid;
+		revision = naos::system::PseudoDevice::revision;
+		features = naos::system::PseudoDevice::features;
+		kind = descriptor_kind::pseudo;
+		aux = 3;
+	} else if (strcmp(path, "/dev/urandom") == 0 || strcmp(path, "/dev/random") == 0) {
+		device_name = "naos://system/dev/urandom";
+		uuid = &naos::system::EntropySource::protocol_uuid;
+		revision = naos::system::EntropySource::revision;
+		features = naos::system::EntropySource::features;
+		kind = descriptor_kind::entropy;
+	} else if (strcmp(path, "/dev/rtc") == 0 || strcmp(path, "/dev/rtc0") == 0) {
+		device_name = strcmp(path, "/dev/rtc") == 0
+		                  ? "naos://system/dev/rtc"
+		                  : "naos://system/dev/rtc0";
+		uuid = &naos::system::RtcClock::protocol_uuid;
+		revision = naos::system::RtcClock::revision;
+		features = naos::system::RtcClock::features;
+		kind = descriptor_kind::rtc;
+	}
+	if (device_name != nullptr) {
+		handled = true;
+		na_handle_t handle = NA_HANDLE_INVALID;
+		int error = connect_named_service(device_name, uuid, revision, features, handle);
+		if (error != 0) {
+			return error;
+		}
+		if (kind == descriptor_kind::pseudo) {
+			uint32_t described = 0;
+			error = pseudo_describe(handle, described);
+			if (error != 0) {
+					_na_handle_close(handle);
+				return error;
+			}
+			aux = described;
+		}
+		const int descriptor_flags = (flags & O_CLOEXEC) != 0 ? FD_CLOEXEC : 0;
+		const int status_flags = (flags & (O_ACCMODE | O_NONBLOCK | O_APPEND));
+		const int new_fd = allocate_fd_with_kind(
+		    handle, status_flags, descriptor_flags, kind, aux
+		);
+		if (new_fd < 0) {
+			_na_handle_close(handle);
+			return EMFILE;
+		}
+		*fd = new_fd;
+		return 0;
+	}
+	if (strncmp(path, "/dev/shm/", 9) == 0) {
+		handled = true;
+		const char *name = path + 9;
+		if (name[0] == 0 || strchr(name, '/') != nullptr)
+			return EINVAL;
+		na_handle_t object = NA_HANDLE_INVALID;
+		uint64_t size = 0;
+		const int error = shm_open_handle(name, flags, mode, object, size);
+		if (error != 0)
+			return error;
+		const int descriptor_flags = (flags & O_CLOEXEC) != 0 ? FD_CLOEXEC : 0;
+		const int status_flags = (flags & (O_ACCMODE | O_NONBLOCK | O_APPEND));
+		const int new_fd = allocate_fd_with_kind(
+		    object, status_flags, descriptor_flags, descriptor_kind::memory
+		);
+		if (new_fd < 0) {
+			_na_handle_close(object);
+			return EMFILE;
+		}
+		*fd = new_fd;
+		return 0;
+	}
+	if (strncmp(path, "/dev/fd/", 8) == 0) {
+		handled = true;
+		const char *cursor = path + 8;
+		if (*cursor == 0)
+			return ENOENT;
+		unsigned long number = 0;
+		for (; *cursor != 0; cursor++) {
+			if (*cursor < '0' || *cursor > '9')
+				return ENOENT;
+			number = number * 10 + static_cast<unsigned long>(*cursor - '0');
+			if (number >= static_cast<unsigned long>(max_fds))
+				return ENOENT;
+		}
+		const int duplicate = duplicate_fd(
+		    static_cast<int>(number), -1, (flags & O_CLOEXEC) != 0 ? FD_CLOEXEC : 0
+		);
+		if (duplicate < 0)
+			return -duplicate;
+		*fd = duplicate;
+		return 0;
+	}
+	return 0;
+}
+
+static int fifo_resolve_path(const char *path, char *out, size_t capacity) {
+	if (path == nullptr || out == nullptr || capacity == 0)
+		return EFAULT;
+	if (path[0] == '/') {
+		if (strlen(path) >= capacity)
+			return ENAMETOOLONG;
+		strcpy(out, path);
+		return 0;
+	}
+	na_handle_t cwd = current_directory();
+	if (cwd == NA_HANDLE_INVALID)
+		return EBADF;
+	naos::system::Directory::path_request request{};
+	call_result result;
+	int error = encoded_native_call(
+	    cwd,
+	    NA_METHOD_DIRECTORY_PATH,
+	    request,
+	    naos::system::Directory::encode_path_request,
+	    result
+	);
+	if (error != 0)
+		return error;
+	naos::system::Directory::path_response response{};
+	if (!naos::system::Directory::decode_path_response(
+	        result.bytes, result.byte_count, response
+	    )) {
+		destroy_result(result);
+		return EIO;
+	}
+	const size_t base_len = response.path.size;
+	const size_t tail_len = strlen(path);
+	const bool root = base_len == 1 && response.path.data[0] == '/';
+	const size_t total = base_len + (root ? 0 : 1) + tail_len + 1;
+	if (total > capacity) {
+		destroy_result(result);
+		return ENAMETOOLONG;
+	}
+	memcpy(out, response.path.data, base_len);
+	if (!root) {
+		out[base_len] = '/';
+		memcpy(out + base_len + 1, path, tail_len);
+		out[base_len + 1 + tail_len] = 0;
+	} else {
+		memcpy(out + base_len, path, tail_len);
+		out[base_len + tail_len] = 0;
+	}
+	destroy_result(result);
+	return 0;
+}
+
+static int fifo_get_stat(const char *path, uint32_t &mode, uint32_t &flags) {
+	char resolved[4096];
+	const int resolve_error = fifo_resolve_path(path, resolved, sizeof(resolved));
+	if (resolve_error != 0)
+		return resolve_error;
+	na_handle_t manager = NA_HANDLE_INVALID;
+	const int connect_error = connect_named_service(
+	    "naos://system/fifo",
+	    &naos::system::FifoManager::protocol_uuid,
+	    naos::system::FifoManager::revision,
+	    naos::system::FifoManager::features,
+	    manager
+	);
+	if (connect_error != 0)
+		return connect_error;
+	naos::system::FifoManager::stat_request request{};
+	const size_t length = strlen(resolved);
+	if (length > 256) {
+		_na_handle_close(manager);
+		return ENAMETOOLONG;
+	}
+	request.name = {reinterpret_cast<const uint8_t *>(resolved), static_cast<uint32_t>(length)};
+	call_result result;
+	const int error = encoded_native_call(
+	    manager,
+	    NA_METHOD_FIFO_MANAGER_STAT,
+	    request,
+	    naos::system::FifoManager::encode_stat_request,
+	    result
+	);
+	(void)_na_handle_close(manager);
+	if (error != 0)
+		return error;
+	naos::system::FifoManager::stat_response response{};
+	const bool decoded = naos::system::FifoManager::decode_stat_response(
+	    result.bytes, result.byte_count, response
+	);
+	destroy_result(result);
+	if (!decoded)
+		return EIO;
+	mode = response.mode;
+	flags = response.flags;
+	return 0;
+}
+
+int fifo_stat_path(const char *path, struct stat *st, bool &handled) {
+	handled = false;
+	uint32_t mode = 0;
+	uint32_t flags = 0;
+	const int error = fifo_get_stat(path, mode, flags);
+	if (error == ENOENT || error == EFAULT || error == EBADF)
+		return 0;
+	if (error != 0)
+		return 0;
+	handled = true;
+	*st = {};
+	st->st_mode = S_IFIFO | (mode & 0777);
+	st->st_nlink = 1;
+	st->st_blksize = 4096;
+	(void)flags;
+	return 0;
+}
+
+int fifo_open_special(const char *path, int flags, int *fd, bool &handled) {
+	handled = false;
+	if (path == nullptr || fd == nullptr)
+		return EFAULT;
+	char resolved[4096];
+	int error = fifo_resolve_path(path, resolved, sizeof(resolved));
+	if (error != 0)
+		return error;
+	uint32_t mode = 0;
+	uint32_t fifo_flags = 0;
+	error = fifo_get_stat(resolved, mode, fifo_flags);
+	if (error != 0)
+		return error;
+	handled = true;
+	(void)mode;
+	(void)fifo_flags;
+	na_handle_t manager = NA_HANDLE_INVALID;
+	error = connect_named_service(
+	    "naos://system/fifo",
+	    &naos::system::FifoManager::protocol_uuid,
+	    naos::system::FifoManager::revision,
+	    naos::system::FifoManager::features,
+	    manager
+	);
+	if (error != 0)
+		return error;
+	naos::system::FifoManager::open_request request{};
+	const size_t length = strlen(resolved);
+	if (length > 256) {
+		_na_handle_close(manager);
+		return ENAMETOOLONG;
+	}
+	request.name = {reinterpret_cast<const uint8_t *>(resolved), static_cast<uint32_t>(length)};
+	uint32_t protocol_flags = 0;
+	const int access = flags & O_ACCMODE;
+	if (access == O_RDONLY)
+		protocol_flags |= 1;
+	else if (access == O_WRONLY)
+		protocol_flags |= 2;
+	else
+		protocol_flags |= 3;
+	if ((flags & O_NONBLOCK) != 0)
+		protocol_flags |= 4;
+	request.flags = protocol_flags;
+	call_result result;
+	error = encoded_native_call(
+	    manager,
+	    NA_METHOD_FIFO_MANAGER_OPEN,
+	    request,
+	    naos::system::FifoManager::encode_open_request,
+	    result
+	);
+	(void)_na_handle_close(manager);
+	if (error != 0)
+		return error;
+	naos::system::FifoManager::open_response response{};
+	if (!naos::system::FifoManager::decode_open_response(
+	        result.bytes, result.byte_count, response
+	    )
+	    || response.endpoint.value >= result.resource_count
+	    || response.write_end.value >= result.resource_count) {
+		destroy_result(result);
+		return EIO;
+	}
+	const na_handle_t primary = result.resources[response.endpoint.value];
+	result.resources[response.endpoint.value] = NA_HANDLE_INVALID;
+	const na_handle_t secondary = result.resources[response.write_end.value];
+	result.resources[response.write_end.value] = NA_HANDLE_INVALID;
+	destroy_result(result);
+	const int descriptor_flags = (flags & O_CLOEXEC) != 0 ? FD_CLOEXEC : 0;
+	const int status_flags = flags & (O_ACCMODE | O_NONBLOCK);
+	na_handle_t handle = primary;
+	na_handle_t write_handle = NA_HANDLE_INVALID;
+	if (access == O_RDWR)
+		write_handle = secondary;
+	else
+		(void)_na_handle_close(secondary);
+	const int new_fd = allocate_fd_with_kind(
+	    handle,
+	    status_flags,
+	    descriptor_flags,
+	    descriptor_kind::stream,
+	    0,
+	    write_handle,
+	    true
+	);
+	if (new_fd < 0) {
+		_na_handle_close(handle);
+		if (write_handle != NA_HANDLE_INVALID)
+			_na_handle_close(write_handle);
+		return EMFILE;
+	}
+	*fd = new_fd;
+	return 0;
+}
+
+int fifo_mkfifo_path(int dirfd, const char *path, mode_t mode) {
+	if (dirfd != AT_FDCWD)
+		return ENOTSUP;
+	char resolved[4096];
+	const int resolve_error = fifo_resolve_path(path, resolved, sizeof(resolved));
+	if (resolve_error != 0)
+		return resolve_error;
+	na_handle_t manager = NA_HANDLE_INVALID;
+	int error = connect_named_service(
+	    "naos://system/fifo",
+	    &naos::system::FifoManager::protocol_uuid,
+	    naos::system::FifoManager::revision,
+	    naos::system::FifoManager::features,
+	    manager
+	);
+	if (error != 0)
+		return error;
+	naos::system::FifoManager::mkfifo_request request{};
+	const size_t length = strlen(resolved);
+	if (length > 256) {
+		_na_handle_close(manager);
+		return ENAMETOOLONG;
+	}
+	request.name = {reinterpret_cast<const uint8_t *>(resolved), static_cast<uint32_t>(length)};
+	request.mode = static_cast<uint32_t>(mode);
+	call_result result;
+	error = encoded_native_call(
+	    manager,
+	    NA_METHOD_FIFO_MANAGER_MKFIFO,
+	    request,
+	    naos::system::FifoManager::encode_mkfifo_request,
+	    result
+	);
+	(void)_na_handle_close(manager);
+	destroy_result(result);
+	return error;
+}
+
+int fifo_unlink_path(int dirfd, const char *path, bool &handled) {
+	handled = false;
+	if (dirfd != AT_FDCWD)
+		return 0;
+	char resolved[4096];
+	const int resolve_error = fifo_resolve_path(path, resolved, sizeof(resolved));
+	if (resolve_error != 0)
+		return 0;
+	uint32_t mode = 0;
+	uint32_t flags = 0;
+	if (fifo_get_stat(resolved, mode, flags) != 0)
+		return 0;
+	na_handle_t manager = NA_HANDLE_INVALID;
+	int error = connect_named_service(
+	    "naos://system/fifo",
+	    &naos::system::FifoManager::protocol_uuid,
+	    naos::system::FifoManager::revision,
+	    naos::system::FifoManager::features,
+	    manager
+	);
+	if (error != 0)
+		return 0;
+	naos::system::FifoManager::unlink_request request{};
+	const size_t length = strlen(resolved);
+	if (length > 256) {
+		_na_handle_close(manager);
+		return ENAMETOOLONG;
+	}
+	request.name = {reinterpret_cast<const uint8_t *>(resolved), static_cast<uint32_t>(length)};
+	call_result result;
+	error = encoded_native_call(
+	    manager,
+	    NA_METHOD_FIFO_MANAGER_UNLINK,
+	    request,
+	    naos::system::FifoManager::encode_unlink_request,
+	    result
+	);
+	(void)_na_handle_close(manager);
+	destroy_result(result);
+	handled = true;
+	return error;
+}
+
+int file_flock_call(na_handle_t handle, uint32_t operation, uint32_t flags) {
+	naos::system::File::flock_request request{};
+	request.operation = operation;
+	request.flags = flags;
+	call_result result;
+	const int error = encoded_native_call(
+	    handle,
+	    NA_METHOD_FILE_FLOCK,
+	    request,
+	    naos::system::File::encode_flock_request,
+	    result
+	);
+	destroy_result(result);
+	return error;
+}
+
 na_handle_t directory_for_fd(int dirfd) {
 	if (dirfd == AT_FDCWD)
 		return current_directory();
@@ -4614,6 +5801,25 @@ int open_path_at(na_handle_t directory, const char *path, int flags, mode_t mode
 				return ENOENT;
 		}
 		return ttyd_open_pty_slave(number, flags, fd);
+	}
+	{
+		bool handled = false;
+		const int special = virtual_path_open(path, flags, mode, fd, handled);
+		if (handled)
+			return special;
+	}
+
+	// fifod owns named FIFOs independently of the VFS tree. Check it before
+	// a mutating open so O_CREAT never creates a regular file over a FIFO.
+	{
+		uint32_t fifo_mode = 0;
+		uint32_t fifo_flags = 0;
+		if (fifo_get_stat(path, fifo_mode, fifo_flags) == 0) {
+			bool handled = false;
+			const int fifo_error = fifo_open_special(path, flags, fd, handled);
+			if (handled)
+				return fifo_error;
+		}
 	}
 
 	// Open the parent directory before a mutating open. For a mounted
@@ -6023,10 +7229,69 @@ int Sysdeps<Read>::operator()(int fd, void *buf, size_t count, ssize_t *bytes_re
 	if (buf == nullptr)
 		return EFAULT;
 	int error;
-	if (slot.kind == naos_native::descriptor_kind::terminal)
+	using naos_native::descriptor_kind;
+	if (slot.kind == descriptor_kind::pseudo) {
+		uint32_t kind = 0;
+		error = naos_native::pseudo_ensure_kind(fd, kind);
+		if (error != 0)
+			return error;
+		return naos_native::pseudo_read_local(kind, buf, count, bytes_read);
+	}
+	if (slot.kind == descriptor_kind::entropy) {
+		error = naos_native::entropy_fill(slot.handle, buf, count);
+		if (error != 0)
+			return error;
+		*bytes_read = static_cast<ssize_t>(count);
+		return 0;
+	}
+	if (slot.kind == descriptor_kind::eventfd) {
+		if (count < 8)
+			return EINVAL;
+		uint64_t value = 0;
+		const auto status = _na_eventfd_read(slot.handle, &value);
+		if (status != NA_STATUS_OK)
+			return naos_native::status_errno(status);
+		memcpy(buf, &value, 8);
+		*bytes_read = 8;
+		return 0;
+	}
+	if (slot.kind == descriptor_kind::timerfd) {
+		if (count < 8)
+			return EINVAL;
+		uint64_t expirations = 0;
+		const auto status = _na_timerfd_read(slot.handle, &expirations);
+		if (status != NA_STATUS_OK)
+			return naos_native::status_errno(status);
+		memcpy(buf, &expirations, 8);
+		*bytes_read = 8;
+		return 0;
+	}
+	if (slot.kind == descriptor_kind::signalfd) {
+		struct signalfd_siginfo siginfo{};
+		if (count < sizeof(siginfo))
+			return EINVAL;
+		na_siginfo_t info{};
+		const auto status = _na_signalfd_read(slot.handle, &info);
+		if (status != NA_STATUS_OK)
+			return naos_native::status_errno(status);
+		siginfo.ssi_signo = static_cast<uint32_t>(info.number);
+		siginfo.ssi_errno = static_cast<int32_t>(info.error);
+		siginfo.ssi_code = static_cast<int32_t>(info.code);
+		siginfo.ssi_pid = static_cast<uint32_t>(info.pid);
+		siginfo.ssi_tid = static_cast<uint32_t>(info.tid);
+		siginfo.ssi_status = static_cast<int32_t>(info.status);
+		memcpy(buf, &siginfo, sizeof(siginfo));
+		*bytes_read = sizeof(siginfo);
+		return 0;
+	}
+	if (slot.kind == descriptor_kind::socket)
+		return naos_native::socket_recv_impl(fd, slot, buf, count, 0, bytes_read);
+	if (slot.kind == descriptor_kind::rtc || slot.kind == descriptor_kind::memory)
+		return EBADF;
+	if (slot.kind == descriptor_kind::terminal)
 		return naos_native::terminal_read(slot, buf, count, bytes_read);
 	const auto handle = slot.handle;
-	if (slot.kind == naos_native::descriptor_kind::file)
+	if (slot.kind == descriptor_kind::file)
 		return naos_native::file_read_call(handle, buf, count, bytes_read);
 	naos::system::Stream::read_request request{};
 	request.size = count;
@@ -6088,8 +7353,30 @@ int Sysdeps<Readv>::operator()(int fd, const struct iovec *iovs, int iovc, ssize
 		}
 		return 0;
 	}
-	if (slot.kind == naos_native::descriptor_kind::file)
+	using naos_native::descriptor_kind;
+	if (slot.kind == descriptor_kind::file)
 		return naos_native::file_readv_call(slot.handle, iovs, iovc, false, 0, bytes_read);
+	if (slot.kind == descriptor_kind::pseudo || slot.kind == descriptor_kind::entropy
+	    || slot.kind == descriptor_kind::eventfd || slot.kind == descriptor_kind::timerfd
+	    || slot.kind == descriptor_kind::signalfd || slot.kind == descriptor_kind::socket
+	    || slot.kind == descriptor_kind::rtc || slot.kind == descriptor_kind::memory || slot.fifo) {
+		for (int i = 0; i < iovc; i++) {
+			if (iovs[i].iov_len == 0)
+				continue;
+			if (iovs[i].iov_base == nullptr)
+				return EFAULT;
+			ssize_t current = 0;
+			int error = Sysdeps<Read>::operator()(
+			    fd, iovs[i].iov_base, iovs[i].iov_len, &current
+			);
+			if (error != 0)
+				return error;
+			*bytes_read += current;
+			if (static_cast<size_t>(current) < iovs[i].iov_len)
+				break;
+		}
+		return 0;
+	}
 	return naos_native::stream_readv_call(slot.handle, iovs, iovc, slot.flags, bytes_read);
 }
 
@@ -6108,10 +7395,40 @@ int Sysdeps<Write>::operator()(int fd, const void *buf, size_t count, ssize_t *b
 	if (buf == nullptr)
 		return EFAULT;
 	int error;
-	if (slot.kind == naos_native::descriptor_kind::terminal)
+	using naos_native::descriptor_kind;
+	if (slot.kind == descriptor_kind::pseudo) {
+		uint32_t kind = 0;
+		error = naos_native::pseudo_ensure_kind(fd, kind);
+		if (error != 0) {
+			return error;
+		}
+		error = naos_native::pseudo_write_local(kind, buf, count, bytes_written);
+		return error;
+	}
+	if (slot.kind == descriptor_kind::eventfd) {
+		if (count < 8)
+			return EINVAL;
+		uint64_t value = 0;
+		memcpy(&value, buf, 8);
+		const auto status = _na_eventfd_write(slot.handle, value);
+		if (status != NA_STATUS_OK)
+			return naos_native::status_errno(status);
+		*bytes_written = 8;
+		return 0;
+	}
+	if (slot.kind == descriptor_kind::socket)
+		return naos_native::socket_send_impl(fd, slot, buf, count, 0, bytes_written);
+	if (slot.kind == descriptor_kind::entropy || slot.kind == descriptor_kind::rtc
+	    || slot.kind == descriptor_kind::memory)
+		return EBADF;
+	if (slot.kind == descriptor_kind::timerfd || slot.kind == descriptor_kind::signalfd)
+		return EINVAL;
+	if (slot.kind == descriptor_kind::terminal)
 		return naos_native::terminal_write(slot, buf, count, bytes_written);
-	const auto handle = slot.handle;
-	if (slot.kind == naos_native::descriptor_kind::file)
+	const auto handle = (slot.fifo && slot.write_handle != NA_HANDLE_INVALID)
+	                        ? slot.write_handle
+	                        : slot.handle;
+	if (slot.kind == descriptor_kind::file)
 		return naos_native::file_write_call(handle, buf, count, slot.flags, bytes_written);
 	naos::system::Stream::write_request request{};
 	request.size = count;
@@ -6176,10 +7493,33 @@ Sysdeps<Writev>::operator()(int fd, const struct iovec *iovs, int iovc, ssize_t 
 		}
 		return 0;
 	}
-	if (slot.kind == naos_native::descriptor_kind::file)
+	using naos_native::descriptor_kind;
+	if (slot.kind == descriptor_kind::file)
 		return naos_native::file_writev_call(
 		    slot.handle, iovs, iovc, false, 0, slot.flags, bytes_written
 		);
+	if (slot.kind == descriptor_kind::pseudo || slot.kind == descriptor_kind::entropy
+	    || slot.kind == descriptor_kind::entropy
+	    || slot.kind == descriptor_kind::eventfd || slot.kind == descriptor_kind::timerfd
+	    || slot.kind == descriptor_kind::signalfd || slot.kind == descriptor_kind::socket
+	    || slot.kind == descriptor_kind::rtc || slot.kind == descriptor_kind::memory || slot.fifo) {
+		for (int i = 0; i < iovc; i++) {
+			if (iovs[i].iov_len == 0)
+				continue;
+			if (iovs[i].iov_base == nullptr)
+				return EFAULT;
+			ssize_t current = 0;
+			int error = Sysdeps<Write>::operator()(
+			    fd, iovs[i].iov_base, iovs[i].iov_len, &current
+			);
+			if (error != 0)
+				return error;
+			*bytes_written += current;
+			if (static_cast<size_t>(current) < iovs[i].iov_len)
+				break;
+		}
+		return 0;
+	}
 	return naos_native::stream_writev_call(slot.handle, iovs, iovc, slot.flags, bytes_written);
 }
 
@@ -6187,6 +7527,14 @@ int Sysdeps<Seek>::operator()(int fd, off_t offset, int whence, off_t *new_offse
 	const auto slot = naos_native::slot_for_fd(fd);
 	if (slot.handle == NA_HANDLE_INVALID)
 		return EBADF;
+	if (new_offset == nullptr)
+		return EFAULT;
+	if (slot.kind == naos_native::descriptor_kind::pseudo) {
+		(void)offset;
+		(void)whence;
+		*new_offset = 0;
+		return 0;
+	}
 	if (slot.kind != naos_native::descriptor_kind::file)
 		return ESPIPE;
 	return naos_native::file_seek_call(slot.handle, offset, whence, new_offset);
@@ -6261,9 +7609,11 @@ int Sysdeps<Ioctl>::operator()(int fd, unsigned long request, void *argument, in
 		else
 			flags &= ~O_NONBLOCK;
 		if (!slot.terminal) {
-			error = naos_native::set_file_flags(stream, flags);
-			if (error != 0)
-				return error;
+			if (slot.kind == naos_native::descriptor_kind::file) {
+				error = naos_native::set_file_flags(stream, flags);
+				if (error != 0)
+					return error;
+			}
 		} else {
 			error = naos_native::terminal_set_status_flags(slot, flags);
 			if (error != 0)
@@ -6286,6 +7636,8 @@ int Sysdeps<Ioctl>::operator()(int fd, unsigned long request, void *argument, in
 		return error;
 	}
 
+	if (slot.kind == naos_native::descriptor_kind::rtc)
+		return naos_native::rtc_ioctl_call(slot.handle, request, argument, result);
 	if (slot.terminal) {
 		const bool set_tostop =
 		    (request == TCSETS || request == TCSETSW || request == TCSETSF) && argument != nullptr;
@@ -6777,6 +8129,15 @@ retry_terminal_watch:
 			ready++;
 			continue;
 		}
+		if (slot.kind == naos_native::descriptor_kind::pseudo
+		    || slot.kind == naos_native::descriptor_kind::entropy
+		    || slot.kind == naos_native::descriptor_kind::memory
+		    || slot.kind == naos_native::descriptor_kind::rtc) {
+			fds[i].revents = fds[i].events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM);
+			if (fds[i].revents != 0)
+				ready++;
+			continue;
+		}
 		if (!slot.terminal) {
 			na_handle_info_t info{};
 			info.struct_size = sizeof(info);
@@ -6784,6 +8145,17 @@ retry_terminal_watch:
 			if (status != NA_STATUS_OK) {
 				fds[i].revents = POLLNVAL;
 				ready++;
+				continue;
+			}
+			if (slot.kind == naos_native::descriptor_kind::pidfd) {
+				if ((info.signals & (NA_SIGNAL_COMPLETED | NA_SIGNAL_OBJECT_REVOKED)) != 0) {
+					if ((fds[i].events & (POLLIN | POLLPRI)) != 0)
+						fds[i].revents |= POLLIN;
+					if (fds[i].revents != 0)
+						ready++;
+				} else if ((fds[i].events & (POLLIN | POLLPRI)) != 0) {
+					append_wait(slot.handle, NA_EPOLL_EVENT_READABLE);
+				}
 				continue;
 			}
 			if (info.binding == NA_BINDING_CLIENT_END
@@ -7025,12 +8397,12 @@ retry_terminal_watch:
 				ready++;
 				continue;
 			}
-			if ((info.signals & NA_SIGNAL_READABLE) != 0
+			if ((info.signals & (NA_SIGNAL_READABLE | NA_SIGNAL_COMPLETED)) != 0
 			    && (fds[i].events & (POLLIN | POLLPRI)) != 0)
 				fds[i].revents |= POLLIN;
 			if ((info.signals & NA_SIGNAL_WRITABLE) != 0 && (fds[i].events & POLLOUT) != 0)
 				fds[i].revents |= POLLOUT;
-			if ((info.signals & NA_SIGNAL_PEER_CLOSED) != 0)
+			if ((info.signals & (NA_SIGNAL_PEER_CLOSED | NA_SIGNAL_OBJECT_REVOKED)) != 0)
 				fds[i].revents |= POLLHUP;
 			if (fds[i].revents != 0)
 				ready++;
@@ -7821,6 +9193,18 @@ int Sysdeps<Mkdir>::operator()(const char *path, mode_t mode) {
 int Sysdeps<Unlinkat>::operator()(int fd, const char *path, int flags) {
 	if (path == nullptr)
 		return EFAULT;
+	if (strncmp(path, "/dev/shm/", 9) == 0) {
+		const char *name = path + 9;
+		if (name[0] == 0 || strchr(name, '/') != nullptr)
+			return EINVAL;
+		return naos_native::shm_unlink_path(name);
+	}
+	{
+		bool handled = false;
+		const int fifo_error = naos_native::fifo_unlink_path(fd, path, handled);
+		if (handled)
+			return fifo_error;
+	}
 	int error;
 	const size_t length = strlen(path);
 	if (length >= 4095)
@@ -7847,6 +9231,16 @@ int Sysdeps<Unlinkat>::operator()(int fd, const char *path, int flags) {
 int Sysdeps<Faccessat>::operator()(int dirfd, const char *pathname, int mode, int flags) {
 	if ((flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW)) != 0)
 		return EINVAL;
+	{
+		struct stat virtual_stat{};
+		bool handled = false;
+		int virtual_error = naos_native::virtual_path_stat(pathname, &virtual_stat, handled);
+		if (handled)
+			return virtual_error;
+		virtual_error = naos_native::fifo_stat_path(pathname, &virtual_stat, handled);
+		if (handled)
+			return virtual_error;
+	}
 	int error;
 	const auto directory = naos_native::directory_for_fd(dirfd);
 	if (directory == NA_HANDLE_INVALID)
@@ -7869,6 +9263,12 @@ int Sysdeps<Mkdirat>::operator()(int dirfd, const char *path, mode_t mode) {
 	);
 	naos_native::destroy_result(result);
 	return error;
+}
+
+int Sysdeps<Mkfifoat>::operator()(int dirfd, const char *path, mode_t mode) {
+	if (path == nullptr)
+		return EFAULT;
+	return naos_native::fifo_mkfifo_path(dirfd, path, mode);
 }
 
 int
@@ -8015,10 +9415,14 @@ int Sysdeps<Truncate>::operator()(const char *path, off_t length) {
 }
 
 int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
-	const auto file = naos_native::handle_for_fd(fd);
-	if (file == NA_HANDLE_INVALID)
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID)
 		return EBADF;
-	return naos_native::file_value_call(file, NA_METHOD_FILE_TRUNCATE, size, 0, false);
+	if (slot.kind == naos_native::descriptor_kind::memory)
+		return naos_native::memory_object_truncate(slot.handle, size);
+	if (slot.kind != naos_native::descriptor_kind::file)
+		return EINVAL;
+	return naos_native::file_value_call(slot.handle, NA_METHOD_FILE_TRUNCATE, size, 0, false);
 }
 
 int Sysdeps<Fallocate>::operator()(int fd, off_t offset, size_t size) {
@@ -8031,9 +9435,17 @@ int Sysdeps<Fallocate>::operator()(int fd, off_t offset, size_t size) {
 }
 
 int Sysdeps<Fsync>::operator()(int fd) {
-	const auto handle = naos_native::handle_for_fd(fd);
-	if (handle == NA_HANDLE_INVALID)
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID)
 		return EBADF;
+	if (slot.kind == naos_native::descriptor_kind::memory
+	    || slot.kind == naos_native::descriptor_kind::pseudo
+	    || slot.kind == naos_native::descriptor_kind::entropy
+	    || slot.kind == naos_native::descriptor_kind::rtc)
+		return 0;
+	if (slot.kind == naos_native::descriptor_kind::socket || slot.fifo)
+		return EINVAL;
+	const auto handle = slot.handle;
 	na_handle_info_t info{};
 	info.struct_size = sizeof(info);
 	if (_na_handle_get_info(handle, &info) == NA_STATUS_OK && info.scope == NA_SCOPE_DIRECTORY) {
@@ -8058,6 +9470,191 @@ int Sysdeps<Fsync>::operator()(int fd) {
 }
 
 int Sysdeps<Fdatasync>::operator()(int fd) { return sysdep<Fsync>(fd); }
+
+int Sysdeps<Flock>::operator()(int fd, int opt) {
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID)
+		return EBADF;
+	if (slot.kind != naos_native::descriptor_kind::file)
+		return EINVAL;
+	uint32_t operation = 0;
+	if ((opt & LOCK_SH) != 0 && (opt & LOCK_EX) == 0)
+		operation = 1;
+	else if ((opt & LOCK_EX) != 0)
+		operation = 2;
+	else if ((opt & LOCK_UN) != 0)
+		operation = 3;
+	else
+		return EINVAL;
+	const bool nonblock = (opt & LOCK_NB) != 0;
+	for (;;) {
+		const int error = naos_native::file_flock_call(
+		    slot.handle, operation, nonblock ? 1u : 0u
+		);
+		if (error != EAGAIN || nonblock)
+			return error;
+		na_time_clock_t delay{};
+		delay.tv_sec = 0;
+		delay.tv_nsec = 1000000;
+		(void)_s_sleep(&delay);
+	}
+}
+
+int Sysdeps<EventfdCreate>::operator()(unsigned int initval, int flags, int *fd) {
+	if (fd == nullptr)
+		return EFAULT;
+	if ((flags & ~(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC)) != 0)
+		return EINVAL;
+	uint32_t native_flags = 0;
+	if ((flags & EFD_SEMAPHORE) != 0)
+		native_flags |= NA_EVENTFD_FLAG_SEMAPHORE;
+	if ((flags & O_NONBLOCK) != 0)
+		native_flags |= NA_EVENTFD_FLAG_NONBLOCK;
+	if ((flags & O_CLOEXEC) != 0)
+		native_flags |= NA_EVENTFD_FLAG_CLOEXEC;
+	na_handle_t handle = NA_HANDLE_INVALID;
+	const auto status = _na_eventfd_create(initval, native_flags, &handle);
+	if (status != NA_STATUS_OK)
+		return naos_native::status_errno(status);
+	const int new_fd = naos_native::allocate_fd_with_kind(
+	    handle,
+	    O_RDWR | (flags & O_NONBLOCK),
+	    (flags & O_CLOEXEC) != 0 ? FD_CLOEXEC : 0,
+	    naos_native::descriptor_kind::eventfd
+	);
+	if (new_fd < 0) {
+		_na_handle_close(handle);
+		return EMFILE;
+	}
+	*fd = new_fd;
+	return 0;
+}
+
+int Sysdeps<TimerfdCreate>::operator()(int clockid, int flags, int *fd) {
+	if (fd == nullptr)
+		return EFAULT;
+	if ((flags & ~(O_NONBLOCK | O_CLOEXEC)) != 0)
+		return EINVAL;
+	uint32_t native_flags = 0;
+	if ((flags & O_NONBLOCK) != 0)
+		native_flags |= NA_TIMERFD_FLAG_NONBLOCK;
+	if ((flags & O_CLOEXEC) != 0)
+		native_flags |= NA_TIMERFD_FLAG_CLOEXEC;
+	na_handle_t handle = NA_HANDLE_INVALID;
+	const auto status = _na_timerfd_create(static_cast<uint32_t>(clockid), native_flags, &handle);
+	if (status != NA_STATUS_OK)
+		return naos_native::status_errno(status);
+	const int new_fd = naos_native::allocate_fd_with_kind(
+	    handle,
+	    O_RDONLY | (flags & O_NONBLOCK),
+	    (flags & O_CLOEXEC) != 0 ? FD_CLOEXEC : 0,
+	    naos_native::descriptor_kind::timerfd
+	);
+	if (new_fd < 0) {
+		_na_handle_close(handle);
+		return EMFILE;
+	}
+	*fd = new_fd;
+	return 0;
+}
+
+int Sysdeps<TimerfdSettime>::operator()(
+    int fd, int flags, const struct itimerspec *value, struct itimerspec *oldvalue
+) {
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID)
+		return EBADF;
+	if (slot.kind != naos_native::descriptor_kind::timerfd)
+		return EINVAL;
+	if (value == nullptr)
+		return EFAULT;
+	uint32_t native_flags = 0;
+	if ((flags & TFD_TIMER_ABSTIME) != 0)
+		native_flags |= NA_TIMERFD_FLAG_ABSTIME;
+	if ((flags & TFD_TIMER_CANCEL_ON_SET) != 0)
+		native_flags |= NA_TIMERFD_FLAG_CANCEL_ON_SET;
+	if ((flags & ~(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)) != 0)
+		return EINVAL;
+	na_itimerspec_t native{};
+	native.interval.tv_sec = value->it_interval.tv_sec;
+	native.interval.tv_nsec = value->it_interval.tv_nsec;
+	native.value.tv_sec = value->it_value.tv_sec;
+	native.value.tv_nsec = value->it_value.tv_nsec;
+	na_itimerspec_t previous{};
+	const auto status = _na_timerfd_settime(slot.handle, native_flags, &native, &previous);
+	if (status != NA_STATUS_OK)
+		return naos_native::status_errno(status);
+	if (oldvalue != nullptr) {
+		oldvalue->it_interval.tv_sec = previous.interval.tv_sec;
+		oldvalue->it_interval.tv_nsec = previous.interval.tv_nsec;
+		oldvalue->it_value.tv_sec = previous.value.tv_sec;
+		oldvalue->it_value.tv_nsec = previous.value.tv_nsec;
+	}
+	return 0;
+}
+
+int Sysdeps<TimerfdGettime>::operator()(int fd, struct itimerspec *its) {
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID)
+		return EBADF;
+	if (slot.kind != naos_native::descriptor_kind::timerfd)
+		return EINVAL;
+	if (its == nullptr)
+		return EFAULT;
+	na_itimerspec_t current{};
+	const auto status = _na_timerfd_gettime(slot.handle, &current);
+	if (status != NA_STATUS_OK)
+		return naos_native::status_errno(status);
+	its->it_interval.tv_sec = current.interval.tv_sec;
+	its->it_interval.tv_nsec = current.interval.tv_nsec;
+	its->it_value.tv_sec = current.value.tv_sec;
+	its->it_value.tv_nsec = current.value.tv_nsec;
+	return 0;
+}
+
+int Sysdeps<SignalfdCreate>::operator()(const sigset_t *mask, int flags, int *fd) {
+	if (mask == nullptr || fd == nullptr)
+		return EFAULT;
+	if ((flags & ~(O_NONBLOCK | O_CLOEXEC)) != 0)
+		return EINVAL;
+	uint64_t native_mask = static_cast<uint64_t>(*mask) << 1;
+	uint32_t native_flags = 0;
+	if ((flags & O_NONBLOCK) != 0)
+		native_flags |= NA_SIGNALFD_FLAG_NONBLOCK;
+	if ((flags & O_CLOEXEC) != 0)
+		native_flags |= NA_SIGNALFD_FLAG_CLOEXEC;
+	const int input = *fd;
+	if (input >= 0) {
+		const auto slot = naos_native::slot_for_fd(input);
+		if (slot.handle == NA_HANDLE_INVALID
+		    || slot.kind != naos_native::descriptor_kind::signalfd)
+			return EBADF;
+		na_handle_t output = NA_HANDLE_INVALID;
+		const auto status = _na_signalfd_create(slot.handle, &native_mask, native_flags, &output);
+		if (status != NA_STATUS_OK)
+			return naos_native::status_errno(status);
+		*fd = input;
+		return 0;
+	}
+	na_handle_t handle = NA_HANDLE_INVALID;
+	const auto status = _na_signalfd_create(
+	    NA_HANDLE_INVALID, &native_mask, native_flags, &handle
+	);
+	if (status != NA_STATUS_OK)
+		return naos_native::status_errno(status);
+	const int new_fd = naos_native::allocate_fd_with_kind(
+	    handle,
+	    O_RDONLY | (flags & O_NONBLOCK),
+	    (flags & O_CLOEXEC) != 0 ? FD_CLOEXEC : 0,
+	    naos_native::descriptor_kind::signalfd
+	);
+	if (new_fd < 0) {
+		_na_handle_close(handle);
+		return EMFILE;
+	}
+	*fd = new_fd;
+	return 0;
+}
 
 int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int *result) {
 	if (result == nullptr)
@@ -8108,9 +9705,11 @@ int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int *result) {
 				return 0;
 			}
 			const auto handle = slot.handle;
-			error = naos_native::set_file_flags(handle, flags);
-			if (error != 0)
-				return error;
+			if (slot.kind == naos_native::descriptor_kind::file) {
+				error = naos_native::set_file_flags(handle, flags);
+				if (error != 0)
+					return error;
+			}
 			if (const int e = naos_native::update_status_flags(fd, flags); e != 0)
 				return e;
 			*result = 0;
@@ -8128,6 +9727,11 @@ int Sysdeps<Stat>::operator()(
 		return EFAULT;
 	int temporary_fd = -1;
 	if (fsfdt != fsfd_target::fd) {
+		bool virtual_handled = false;
+		const int virtual_error =
+		    naos_native::virtual_path_stat(path, statbuf, virtual_handled);
+		if (virtual_handled)
+			return virtual_error;
 		// Path-form query: prefer Directory.stat_node (revision 2), which
 		// honors AT_SYMLINK_NOFOLLOW on the final component and returns
 		// ENOENT for missing paths without opening anything.
@@ -8164,6 +9768,13 @@ int Sysdeps<Stat>::operator()(
 				}
 			}
 			naos_native::destroy_result(result);
+			if (error == ENOENT) {
+				bool fifo_handled = false;
+				const int fifo_error =
+				    naos_native::fifo_stat_path(path, statbuf, fifo_handled);
+				if (fifo_handled)
+					error = fifo_error;
+			}
 			return error;
 		}
 		// Transitional fallback (Phase-4 removal): open+stat simulation; it
@@ -8172,6 +9783,18 @@ int Sysdeps<Stat>::operator()(
 		if (error != 0)
 			return error;
 		fd = temporary_fd;
+	}
+	if (fsfdt == fsfd_target::fd) {
+		const auto slot = naos_native::slot_for_fd(fd);
+		if (slot.handle == NA_HANDLE_INVALID && slot.kind != naos_native::descriptor_kind::socket)
+			return EBADF;
+		if (slot.kind == naos_native::descriptor_kind::memory)
+			return naos_native::memory_object_fstat(slot.handle, statbuf);
+		if (slot.kind != naos_native::descriptor_kind::stream || slot.fifo) {
+			const int fd_stat = naos_native::fill_fd_stat_public(slot, statbuf);
+			if (fd_stat != EOPNOTSUPP)
+				return fd_stat;
+		}
 	}
 	const auto target = naos_native::handle_for_fd(fd);
 	if (target == NA_HANDLE_INVALID) {
@@ -8341,6 +9964,976 @@ int Sysdeps<Kill>::operator()(int pid, int sig) {
 		return ENOTSUP;
 	}
 	return naos_syscall_error(_s_sigsend(&target, sig, nullptr));
+}
+
+
+namespace naos_native {
+
+static int socket_sleep_tick() {
+	na_time_clock_t delay{};
+	delay.tv_sec = 0;
+	delay.tv_nsec = 1000000;
+	const int status = _s_sleep(&delay);
+	return status == 0 ? 0 : naos_syscall_error(status);
+}
+
+static int socket_unix_address(
+    const struct sockaddr *addr,
+    socklen_t len,
+    uint32_t &addr_kind,
+    const uint8_t *&bytes,
+    size_t &bytes_len
+) {
+	if (addr == nullptr)
+		return EFAULT;
+	if (len < static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path)))
+		return EINVAL;
+	if (addr->sa_family != AF_UNIX)
+		return EAFNOSUPPORT;
+	const auto *un = reinterpret_cast<const struct sockaddr_un *>(addr);
+	const size_t path_offset = offsetof(struct sockaddr_un, sun_path);
+	const size_t supplied = static_cast<size_t>(len) - path_offset;
+	const size_t max_len = sizeof(un->sun_path);
+	if (supplied > max_len)
+		return EINVAL;
+	if (supplied == 0)
+		return EINVAL;
+	if (un->sun_path[0] == 0) {
+		addr_kind = 2;
+		bytes = reinterpret_cast<const uint8_t *>(un->sun_path);
+		bytes_len = supplied;
+		return 0;
+	}
+	size_t length = 0;
+	while (length < supplied && un->sun_path[length] != 0)
+		length++;
+	if (length == 0)
+		return EINVAL;
+	addr_kind = 1;
+	bytes = reinterpret_cast<const uint8_t *>(un->sun_path);
+	bytes_len = length;
+	return 0;
+}
+
+static uint32_t socket_type_to_protocol(uint32_t socket_type) {
+	switch (socket_type) {
+		case SOCK_STREAM:
+			return 1;
+		case SOCK_DGRAM:
+			return 2;
+		case SOCK_SEQPACKET:
+			return 3;
+		default:
+			return 0;
+	}
+}
+
+static socket_stream_buffer *socket_buffer_new() {
+	auto *buffer = static_cast<socket_stream_buffer *>(
+	    getAllocator().allocate(sizeof(socket_stream_buffer))
+	);
+	if (buffer == nullptr)
+		return nullptr;
+	buffer->data = static_cast<uint8_t *>(getAllocator().allocate(65536));
+	if (buffer->data == nullptr) {
+		getAllocator().deallocate(buffer, sizeof(socket_stream_buffer));
+		return nullptr;
+	}
+	buffer->length = 0;
+	buffer->offset = 0;
+	buffer->refs = 1;
+	return buffer;
+}
+
+static socket_stream_buffer *socket_buffer_for_fd(int fd, const fd_slot &slot) {
+	if (slot.socket_buffer != nullptr)
+		return slot.socket_buffer;
+	auto *candidate = socket_buffer_new();
+	if (candidate == nullptr)
+		return nullptr;
+	lock_fds();
+	auto *existing = (fd >= 0 && fd < max_fds) ? fd_slots[fd].socket_buffer : nullptr;
+	if (existing != nullptr) {
+		unlock_fds();
+		socket_buffer_release(candidate);
+		return existing;
+	}
+	if (fd >= 0 && fd < max_fds)
+		fd_slots[fd].socket_buffer = candidate;
+	unlock_fds();
+	if (fd < 0 || fd >= max_fds) {
+		socket_buffer_release(candidate);
+		return nullptr;
+	}
+	return candidate;
+}
+
+static void socket_close_resources(na_handle_t *resources, size_t count) {
+	for (size_t i = 0; i < count; i++) {
+		if (resources[i] != NA_HANDLE_INVALID)
+			(void)_na_handle_close(resources[i]);
+	}
+}
+
+static int socket_deliver_resources(
+    na_handle_t *resources, size_t count, struct msghdr *hdr, size_t capacity
+) {
+	if (count == 0) {
+		if (hdr != nullptr)
+			hdr->msg_controllen = 0;
+		return 0;
+	}
+	if (hdr == nullptr || hdr->msg_control == nullptr) {
+		socket_close_resources(resources, count);
+		return 0;
+	}
+	const size_t required = CMSG_SPACE(count * sizeof(int));
+	if (capacity < required) {
+		socket_close_resources(resources, count);
+		hdr->msg_controllen = 0;
+		hdr->msg_flags |= MSG_CTRUNC;
+		return 0;
+	}
+	int fds[NA_CHANNEL_MAX_RESOURCES] = {};
+	for (size_t i = 0; i < count; i++) {
+		bool master = false;
+		const bool terminal = terminal_handle_scope(resources[i], master);
+		auto kind = descriptor_kind_for_handle(resources[i], terminal);
+		const uint32_t aux = kind == descriptor_kind::socket ? 1 : 0;
+		const int new_fd = allocate_fd_with_kind(resources[i], O_RDWR, 0, kind, aux);
+		if (new_fd < 0) {
+			for (size_t closed = 0; closed < i; closed++)
+				(void)close_fd(fds[closed]);
+			socket_close_resources(resources + i, count - i);
+			if (hdr != nullptr)
+				hdr->msg_controllen = 0;
+			return EMFILE;
+		}
+		if (terminal) {
+			lock_fds();
+			if (new_fd >= 0 && new_fd < max_fds) {
+				fd_slots[new_fd].terminal = true;
+				fd_slots[new_fd].master = master;
+			}
+			unlock_fds();
+		}
+		resources[i] = NA_HANDLE_INVALID;
+		fds[i] = new_fd;
+	}
+	auto *cmsg = reinterpret_cast<struct cmsghdr *>(hdr->msg_control);
+	memset(hdr->msg_control, 0, required);
+	cmsg->cmsg_len = CMSG_LEN(count * sizeof(int));
+	cmsg->cmsg_level = SOL_SOCKET;
+	cmsg->cmsg_type = SCM_RIGHTS;
+	memcpy(CMSG_DATA(cmsg), fds, count * sizeof(int));
+	hdr->msg_controllen = required;
+	return 0;
+}
+
+static int socket_channel_send_prepared(
+    const fd_slot &slot,
+    const uint8_t *data,
+    size_t count,
+    na_resource_disposition_t *dispositions,
+    size_t disposition_count,
+    bool nonblock,
+    ssize_t *written
+) {
+	na_handle_info_t info{};
+	info.struct_size = sizeof(info);
+	if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK
+	    || info.binding != NA_BINDING_RAW_CHANNEL_END)
+		return ENOTCONN;
+	uint32_t protocol_type = 1;
+	if (slot.aux == SOCK_DGRAM)
+		protocol_type = 2;
+	else if (slot.aux == SOCK_SEQPACKET)
+		protocol_type = 3;
+	if (protocol_type != 1 && count > NA_CHANNEL_MAX_MESSAGE_BYTES)
+		return EMSGSIZE;
+	size_t sent = 0;
+	bool resources_sent = false;
+	do {
+		const size_t remaining = count - sent;
+		const size_t chunk =
+		    remaining > NA_CHANNEL_MAX_MESSAGE_BYTES ? NA_CHANNEL_MAX_MESSAGE_BYTES : remaining;
+		na_channel_send_frame_t frame{};
+		frame.struct_size = sizeof(frame);
+		frame.bytes = chunk == 0 ? 0 : reinterpret_cast<uint64_t>(data + sent);
+		frame.byte_count = chunk;
+		if (!resources_sent && disposition_count != 0) {
+			frame.resources = reinterpret_cast<uint64_t>(dispositions);
+			frame.resource_count = disposition_count;
+		}
+		na_status_t status = NA_STATUS_WOULD_BLOCK;
+		for (;;) {
+			status = _na_channel_send(slot.handle, &frame);
+			if (status != NA_STATUS_WOULD_BLOCK || nonblock)
+				break;
+			const int sleep_error = socket_sleep_tick();
+			if (sleep_error != 0) {
+				socket_close_resources(
+				    nullptr, 0
+				);
+				for (size_t i = 0; i < disposition_count; i++)
+					if (dispositions[i].handle != NA_HANDLE_INVALID)
+						(void)_na_handle_close(dispositions[i].handle);
+				return sleep_error;
+			}
+		}
+		if (status != NA_STATUS_OK)
+			return status_errno(status);
+		resources_sent = true;
+		sent += chunk;
+		if (protocol_type != 1)
+			break;
+		if (chunk == 0 && count == 0)
+			break;
+	} while (sent < count);
+	*written = static_cast<ssize_t>(sent);
+	return 0;
+}
+
+static int socket_send_core(
+    const fd_slot &slot,
+    const void *buf,
+    size_t count,
+    int flags,
+    const struct msghdr *hdr,
+    ssize_t *written
+) {
+	if (written == nullptr)
+		return EFAULT;
+	const bool nonblock =
+	    (slot.flags & O_NONBLOCK) != 0 || (flags & MSG_DONTWAIT) != 0;
+	na_resource_disposition_t dispositions[NA_CHANNEL_MAX_RESOURCES] = {};
+	size_t disposition_count = 0;
+	auto cleanup_dispositions = [&]() {
+		for (size_t i = 0; i < disposition_count; i++) {
+			if (dispositions[i].handle != NA_HANDLE_INVALID)
+				(void)_na_handle_close(dispositions[i].handle);
+		}
+		disposition_count = 0;
+	};
+	uint8_t *gathered = nullptr;
+	const uint8_t *send_data = static_cast<const uint8_t *>(buf);
+	size_t send_count = count;
+	if (hdr != nullptr) {
+		size_t total = 0;
+		const size_t iov_count = hdr->msg_iovlen;
+		if (iov_count > 1024)
+			return EMSGSIZE;
+		for (size_t i = 0; i < iov_count; i++) {
+			if (hdr->msg_iov[i].iov_len > SIZE_MAX - total)
+				return EMSGSIZE;
+			total += hdr->msg_iov[i].iov_len;
+		}
+		if (total > 65536)
+			return EMSGSIZE;
+		if (total != 0) {
+			gathered = static_cast<uint8_t *>(getAllocator().allocate(total));
+			if (gathered == nullptr)
+				return ENOMEM;
+			size_t offset = 0;
+			for (size_t i = 0; i < iov_count; i++) {
+				if (hdr->msg_iov[i].iov_len != 0) {
+					if (hdr->msg_iov[i].iov_base == nullptr) {
+						getAllocator().deallocate(gathered, total);
+						return EFAULT;
+					}
+					memcpy(gathered + offset, hdr->msg_iov[i].iov_base, hdr->msg_iov[i].iov_len);
+					offset += hdr->msg_iov[i].iov_len;
+				}
+			}
+		}
+		send_data = gathered;
+		send_count = total;
+		const size_t capacity = hdr->msg_controllen;
+		if (capacity >= sizeof(struct cmsghdr) && hdr->msg_control != nullptr) {
+			struct msghdr scan = *hdr;
+			scan.msg_controllen = capacity;
+			for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&scan); cmsg != nullptr;
+			     cmsg = CMSG_NXTHDR(&scan, cmsg)) {
+				if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
+					continue;
+				if (cmsg->cmsg_len < CMSG_LEN(0))
+					continue;
+				const size_t payload = static_cast<size_t>(cmsg->cmsg_len) - CMSG_LEN(0);
+				const size_t count_fds = payload / sizeof(int);
+				const auto *fds = reinterpret_cast<const int *>(CMSG_DATA(cmsg));
+				for (size_t index = 0; index < count_fds; index++) {
+					if (disposition_count >= NA_CHANNEL_MAX_RESOURCES) {
+						cleanup_dispositions();
+						if (gathered != nullptr)
+							getAllocator().deallocate(gathered, send_count);
+						return EINVAL;
+					}
+					const auto fd_slot_target = slot_for_fd(fds[index]);
+					if (fd_slot_target.handle == NA_HANDLE_INVALID) {
+						cleanup_dispositions();
+						if (gathered != nullptr)
+							getAllocator().deallocate(gathered, send_count);
+						return EBADF;
+					}
+					na_handle_t duplicate = NA_HANDLE_INVALID;
+					const auto status =
+					    _na_handle_duplicate(fd_slot_target.handle, 0, &duplicate);
+					if (status != NA_STATUS_OK) {
+						cleanup_dispositions();
+						if (gathered != nullptr)
+							getAllocator().deallocate(gathered, send_count);
+						return status_errno(status);
+					}
+					dispositions[disposition_count].handle = duplicate;
+					dispositions[disposition_count].operation = NA_RESOURCE_MOVE;
+					dispositions[disposition_count].flags = 0;
+					dispositions[disposition_count].scope = 0;
+					disposition_count++;
+				}
+			}
+		}
+	}
+	int result = socket_channel_send_prepared(
+	    slot, send_data, send_count, dispositions, disposition_count, nonblock, written
+	);
+	if (result == 0 && disposition_count != 0)
+		disposition_count = 0; // kernel consumed transferred handles
+	if (result != 0)
+		cleanup_dispositions();
+	if (gathered != nullptr)
+		getAllocator().deallocate(gathered, send_count);
+	return result;
+}
+
+int socket_send_impl(
+    int fd, const fd_slot &slot, const void *buf, size_t count, int flags, ssize_t *written
+) {
+	(void)fd;
+	return socket_send_core(slot, buf, count, flags, nullptr, written);
+}
+
+static size_t socket_copy_scatter(
+    void *buf, struct msghdr *hdr, const uint8_t *source, size_t length, size_t limit
+) {
+	size_t copy = length < limit ? length : limit;
+	if (hdr == nullptr) {
+		if (copy != 0)
+			memcpy(buf, source, copy);
+		return copy;
+	}
+	size_t remaining = copy;
+	size_t offset = 0;
+	for (size_t i = 0; i < hdr->msg_iovlen && remaining != 0; i++) {
+		const size_t take = hdr->msg_iov[i].iov_len < remaining ? hdr->msg_iov[i].iov_len : remaining;
+		if (take != 0)
+			memcpy(hdr->msg_iov[i].iov_base, source + offset, take);
+		offset += take;
+		remaining -= take;
+	}
+	return copy;
+}
+
+static size_t socket_user_capacity(void *buf, struct msghdr *hdr, size_t fallback) {
+	if (hdr == nullptr)
+		return fallback;
+	size_t total = 0;
+	for (size_t i = 0; i < hdr->msg_iovlen; i++) {
+		if (hdr->msg_iov[i].iov_len > SIZE_MAX - total)
+			return SIZE_MAX;
+		total += hdr->msg_iov[i].iov_len;
+	}
+	return total;
+}
+
+static int socket_recv_core(
+    int fd,
+    const fd_slot &slot,
+    void *buf,
+    size_t count,
+    int flags,
+    struct msghdr *hdr,
+    ssize_t *read_out
+) {
+	if (read_out == nullptr)
+		return EFAULT;
+	na_handle_info_t info{};
+	info.struct_size = sizeof(info);
+	if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK
+	    || info.binding != NA_BINDING_RAW_CHANNEL_END)
+		return ENOTCONN;
+	size_t control_capacity = 0;
+	if (hdr != nullptr) {
+		control_capacity = hdr->msg_controllen;
+		hdr->msg_controllen = 0;
+		hdr->msg_flags = 0;
+		hdr->msg_namelen = 0;
+	}
+	const bool nonblock =
+	    (slot.flags & O_NONBLOCK) != 0 || (flags & MSG_DONTWAIT) != 0 || (flags & MSG_PEEK) != 0;
+	const size_t user_capacity = socket_user_capacity(buf, hdr, count);
+	const bool stream = slot.aux == SOCK_STREAM;
+	na_handle_t resources[NA_CHANNEL_MAX_RESOURCES] = {};
+	size_t resource_count = 0;
+
+	if (stream) {
+		auto *buffer = socket_buffer_for_fd(fd, slot);
+		if (buffer == nullptr)
+			return ENOMEM;
+		if (buffer->offset == buffer->length) {
+			buffer->offset = 0;
+			buffer->length = 0;
+		}
+		if (buffer->offset < buffer->length) {
+			const size_t available = buffer->length - buffer->offset;
+			const size_t copied = socket_copy_scatter(
+			    buf, hdr, buffer->data + buffer->offset, available, user_capacity
+			);
+			if ((flags & MSG_PEEK) == 0)
+				buffer->offset += copied;
+			if (buffer->offset == buffer->length) {
+				buffer->offset = 0;
+				buffer->length = 0;
+			}
+			if (hdr != nullptr)
+				hdr->msg_controllen = 0;
+			*read_out = static_cast<ssize_t>(copied);
+			return 0;
+		}
+		uint8_t *message = static_cast<uint8_t *>(getAllocator().allocate(65536));
+		if (message == nullptr)
+			return ENOMEM;
+		size_t actual = 0;
+		na_status_t status = NA_STATUS_WOULD_BLOCK;
+		na_channel_receive_frame_t frame{};
+		for (;;) {
+			frame = {};
+			frame.struct_size = sizeof(frame);
+			frame.bytes = reinterpret_cast<uint64_t>(message);
+			frame.byte_capacity = 65536;
+			frame.resources = reinterpret_cast<uint64_t>(resources);
+			frame.resource_capacity = NA_CHANNEL_MAX_RESOURCES;
+			status = _na_channel_receive(slot.handle, &frame);
+			if (status != NA_STATUS_WOULD_BLOCK || nonblock)
+				break;
+			const int sleep_error = socket_sleep_tick();
+			if (sleep_error != 0) {
+				getAllocator().deallocate(message, 65536);
+				return sleep_error;
+			}
+		}
+		if (status == NA_STATUS_PEER_CLOSED) {
+			getAllocator().deallocate(message, 65536);
+			*read_out = 0;
+			return 0;
+		}
+		if (status == NA_STATUS_WOULD_BLOCK) {
+			getAllocator().deallocate(message, 65536);
+			return EAGAIN;
+		}
+		if (status != NA_STATUS_OK) {
+			getAllocator().deallocate(message, 65536);
+			return status_errno(status);
+		}
+		actual = static_cast<size_t>(frame.actual_bytes);
+		resource_count = static_cast<size_t>(frame.actual_resources);
+		if (actual > 65536) {
+			getAllocator().deallocate(message, 65536);
+			socket_close_resources(resources, resource_count);
+			return EIO;
+		}
+		if ((flags & MSG_PEEK) == 0) {
+			memcpy(buffer->data, message, actual);
+			buffer->offset = 0;
+			buffer->length = actual;
+			const size_t copied =
+			    socket_copy_scatter(buf, hdr, buffer->data, actual, user_capacity);
+			buffer->offset = copied;
+			if (buffer->offset == buffer->length) {
+				buffer->offset = 0;
+				buffer->length = 0;
+			}
+			getAllocator().deallocate(message, 65536);
+			const int deliver_error =
+			    socket_deliver_resources(resources, resource_count, hdr, control_capacity);
+			*read_out = deliver_error == 0 ? static_cast<ssize_t>(copied) : 0;
+			return deliver_error;
+		}
+		const size_t copied = socket_copy_scatter(buf, hdr, message, actual, user_capacity);
+		if (actual != 0) {
+			memcpy(buffer->data, message, actual);
+			buffer->offset = 0;
+			buffer->length = actual;
+		}
+		getAllocator().deallocate(message, 65536);
+		const int deliver_error = socket_deliver_resources(resources, resource_count, hdr, control_capacity);
+		*read_out = deliver_error == 0 ? static_cast<ssize_t>(copied) : 0;
+		return deliver_error;
+	}
+
+	uint8_t *message = static_cast<uint8_t *>(getAllocator().allocate(65536));
+	if (message == nullptr)
+		return ENOMEM;
+	na_channel_receive_frame_t frame{};
+	size_t actual = 0;
+	na_status_t status = NA_STATUS_WOULD_BLOCK;
+	for (;;) {
+		frame = na_channel_receive_frame_t{};
+		frame.struct_size = sizeof(frame);
+		frame.bytes = reinterpret_cast<uint64_t>(message);
+		frame.byte_capacity = 65536;
+		frame.resources = reinterpret_cast<uint64_t>(resources);
+		frame.resource_capacity = NA_CHANNEL_MAX_RESOURCES;
+		status = _na_channel_receive(slot.handle, &frame);
+		if (status != NA_STATUS_WOULD_BLOCK || nonblock)
+			break;
+		const int sleep_error = socket_sleep_tick();
+		if (sleep_error != 0) {
+			getAllocator().deallocate(message, 65536);
+			return sleep_error;
+		}
+	}
+	if (status == NA_STATUS_PEER_CLOSED) {
+		getAllocator().deallocate(message, 65536);
+		*read_out = 0;
+		return 0;
+	}
+	if (status == NA_STATUS_WOULD_BLOCK) {
+		getAllocator().deallocate(message, 65536);
+		return EAGAIN;
+	}
+	if (status != NA_STATUS_OK) {
+		getAllocator().deallocate(message, 65536);
+		return status_errno(status);
+	}
+	actual = static_cast<size_t>(frame.actual_bytes);
+	resource_count = static_cast<size_t>(frame.actual_resources);
+	if (actual > 65536) {
+		getAllocator().deallocate(message, 65536);
+		socket_close_resources(resources, resource_count);
+		return EIO;
+	}
+	const size_t copied = socket_copy_scatter(buf, hdr, message, actual, user_capacity);
+	getAllocator().deallocate(message, 65536);
+	const int deliver_error = socket_deliver_resources(resources, resource_count, hdr, control_capacity);
+	*read_out = deliver_error == 0 ? static_cast<ssize_t>(copied) : 0;
+	return deliver_error;
+}
+
+int socket_recv_impl(
+    int fd, const fd_slot &slot, void *buf, size_t count, int flags, ssize_t *read_out
+) {
+	return socket_recv_core(fd, slot, buf, count, flags, nullptr, read_out);
+}
+
+} // namespace naos_native
+
+int Sysdeps<Socket>::operator()(int family, int type, int protocol, int *fd) {
+	if (fd == nullptr)
+		return EFAULT;
+	if (family != AF_UNIX)
+		return EAFNOSUPPORT;
+	const int base_type = type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
+	if (base_type != SOCK_STREAM && base_type != SOCK_DGRAM && base_type != SOCK_SEQPACKET)
+		return ESOCKTNOSUPPORT;
+	if (protocol != 0)
+		return EPROTONOSUPPORT;
+	na_handle_t dummy = NA_HANDLE_INVALID;
+	const auto status = _na_eventfd_create(0, 0, &dummy);
+	if (status != NA_STATUS_OK)
+		return naos_native::status_errno(status);
+	const int new_fd = naos_native::allocate_fd_with_kind(
+	    dummy,
+	    O_RDWR | ((type & SOCK_NONBLOCK) != 0 ? O_NONBLOCK : 0),
+	    (type & SOCK_CLOEXEC) != 0 ? FD_CLOEXEC : 0,
+	    naos_native::descriptor_kind::socket,
+	    static_cast<uint32_t>(base_type)
+	);
+	if (new_fd < 0) {
+		_na_handle_close(dummy);
+		return EMFILE;
+	}
+	*fd = new_fd;
+	return 0;
+}
+
+int Sysdeps<Socketpair>::operator()(int domain, int type_and_flags, int proto, int *fds) {
+	if (fds == nullptr)
+		return EFAULT;
+	if (domain != AF_UNIX)
+		return EAFNOSUPPORT;
+	const int base_type = type_and_flags & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
+	if (base_type != SOCK_STREAM && base_type != SOCK_DGRAM && base_type != SOCK_SEQPACKET)
+		return ESOCKTNOSUPPORT;
+	if (proto != 0)
+		return EPROTONOSUPPORT;
+	na_handle_t left = NA_HANDLE_INVALID;
+	na_handle_t right = NA_HANDLE_INVALID;
+	const auto status = _na_channel_create(nullptr, &left, &right);
+	if (status != NA_STATUS_OK)
+		return naos_native::status_errno(status);
+	const int flags = O_RDWR | ((type_and_flags & SOCK_NONBLOCK) != 0 ? O_NONBLOCK : 0);
+	const int fd_flags = (type_and_flags & SOCK_CLOEXEC) != 0 ? FD_CLOEXEC : 0;
+	const int first = naos_native::allocate_fd_with_kind(
+	    left, flags, fd_flags, naos_native::descriptor_kind::socket,
+	    static_cast<uint32_t>(base_type)
+	);
+	if (first < 0) {
+		_na_handle_close(left);
+		_na_handle_close(right);
+		return EMFILE;
+	}
+	const int second = naos_native::allocate_fd_with_kind(
+	    right, flags, fd_flags, naos_native::descriptor_kind::socket,
+	    static_cast<uint32_t>(base_type)
+	);
+	if (second < 0) {
+		(void)naos_native::close_fd(first);
+		_na_handle_close(right);
+		return EMFILE;
+	}
+	fds[0] = first;
+	fds[1] = second;
+	return 0;
+}
+
+int Sysdeps<Bind>::operator()(int fd, const struct sockaddr *addr_ptr, socklen_t addr_length) {
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
+		return EBADF;
+	uint32_t addr_kind = 0;
+	const uint8_t *address = nullptr;
+	size_t address_length = 0;
+	int error = naos_native::socket_unix_address(
+	    addr_ptr, addr_length, addr_kind, address, address_length
+	);
+	if (error != 0)
+		return error;
+	const uint32_t sock_type = naos_native::socket_type_to_protocol(slot.aux);
+	if (sock_type == 0)
+		return EINVAL;
+	na_handle_t manager = NA_HANDLE_INVALID;
+	error = naos_native::connect_named_service(
+	    "naos://system/uds",
+	    &naos::system::UnixSocketManager::protocol_uuid,
+	    naos::system::UnixSocketManager::revision,
+	    naos::system::UnixSocketManager::features,
+	    manager
+	);
+	if (error != 0)
+		return error;
+	naos::system::UnixSocketManager::bind_request request{};
+	request.sock_type = sock_type;
+	request.addr_kind = addr_kind;
+	request.address = {address, static_cast<uint32_t>(address_length)};
+	naos_native::call_result result;
+	error = naos_native::encoded_native_call(
+	    manager,
+	    NA_METHOD_UNIX_SOCKET_MANAGER_BIND,
+	    request,
+	    naos::system::UnixSocketManager::encode_bind_request,
+	    result
+	);
+	(void)_na_handle_close(manager);
+	if (error != 0)
+		return error;
+	naos::system::UnixSocketManager::bind_response response{};
+	if (!naos::system::UnixSocketManager::decode_bind_response(
+	        result.bytes, result.byte_count, response
+	    )
+	    || response.listener.value >= result.resource_count) {
+		naos_native::destroy_result(result);
+		return EIO;
+	}
+	const na_handle_t listener = result.resources[response.listener.value];
+	result.resources[response.listener.value] = NA_HANDLE_INVALID;
+	naos_native::destroy_result(result);
+	const na_handle_t old_handle = slot.handle;
+	naos_native::lock_fds();
+	if (fd >= 0 && fd < naos_native::max_fds
+	    && naos_native::fd_slots[fd].kind == naos_native::descriptor_kind::socket) {
+		naos_native::fd_slots[fd].handle = listener;
+		naos_native::unlock_fds();
+		if (old_handle != NA_HANDLE_INVALID && old_handle != listener)
+			(void)_na_handle_close(old_handle);
+		return 0;
+	}
+	naos_native::unlock_fds();
+	_na_handle_close(listener);
+	return EBADF;
+}
+
+int Sysdeps<Listen>::operator()(int fd, int backlog) {
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
+		return EBADF;
+	na_handle_info_t info{};
+	info.struct_size = sizeof(info);
+	if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK
+	    || info.scope != NA_SCOPE_UNIX_SOCKET_LISTENER)
+		return EINVAL;
+	naos::system::UnixSocketListener::listen_request request{};
+	request.backlog = backlog <= 0 ? 0 : static_cast<uint32_t>(backlog);
+	naos_native::call_result result;
+	const int error = naos_native::encoded_native_call(
+	    slot.handle,
+	    NA_METHOD_UNIX_SOCKET_LISTENER_LISTEN,
+	    request,
+	    naos::system::UnixSocketListener::encode_listen_request,
+	    result
+	);
+	naos_native::destroy_result(result);
+	return error;
+}
+
+int Sysdeps<Connect>::operator()(int fd, const struct sockaddr *addr_ptr, socklen_t addr_length) {
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
+		return EBADF;
+	uint32_t addr_kind = 0;
+	const uint8_t *address = nullptr;
+	size_t address_length = 0;
+	int error = naos_native::socket_unix_address(
+	    addr_ptr, addr_length, addr_kind, address, address_length
+	);
+	if (error != 0)
+		return error;
+	const uint32_t sock_type = naos_native::socket_type_to_protocol(slot.aux);
+	if (sock_type == 0)
+		return EINVAL;
+	na_handle_t manager = NA_HANDLE_INVALID;
+	error = naos_native::connect_named_service(
+	    "naos://system/uds",
+	    &naos::system::UnixSocketManager::protocol_uuid,
+	    naos::system::UnixSocketManager::revision,
+	    naos::system::UnixSocketManager::features,
+	    manager
+	);
+	if (error != 0)
+		return error;
+	naos::system::UnixSocketManager::connect_request request{};
+	request.sock_type = sock_type;
+	request.addr_kind = addr_kind;
+	request.address = {address, static_cast<uint32_t>(address_length)};
+	request.flags = (slot.flags & O_NONBLOCK) != 0 ? 1 : 0;
+	naos_native::call_result result;
+	error = naos_native::encoded_native_call(
+	    manager,
+	    NA_METHOD_UNIX_SOCKET_MANAGER_CONNECT,
+	    request,
+	    naos::system::UnixSocketManager::encode_connect_request,
+	    result
+	);
+	(void)_na_handle_close(manager);
+	if (error != 0)
+		return error;
+	naos::system::UnixSocketManager::connect_response response{};
+	if (!naos::system::UnixSocketManager::decode_connect_response(
+	        result.bytes, result.byte_count, response
+	    )
+	    || response.peer_channel.value >= result.resource_count) {
+		naos_native::destroy_result(result);
+		return EIO;
+	}
+	const na_handle_t peer = result.resources[response.peer_channel.value];
+	result.resources[response.peer_channel.value] = NA_HANDLE_INVALID;
+	naos_native::destroy_result(result);
+	const na_handle_t old_handle = slot.handle;
+	naos_native::lock_fds();
+	if (fd >= 0 && fd < naos_native::max_fds
+	    && naos_native::fd_slots[fd].kind == naos_native::descriptor_kind::socket) {
+		naos_native::fd_slots[fd].handle = peer;
+		naos_native::unlock_fds();
+		if (old_handle != NA_HANDLE_INVALID && old_handle != peer)
+			(void)_na_handle_close(old_handle);
+		return 0;
+	}
+	naos_native::unlock_fds();
+	_na_handle_close(peer);
+	return EBADF;
+}
+
+int Sysdeps<Accept>::operator()(
+    int fd,
+    int *newfd,
+    struct sockaddr *addr_ptr,
+    socklen_t *addr_length,
+    int flags
+) {
+	if (newfd == nullptr)
+		return EFAULT;
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
+		return EBADF;
+	na_handle_info_t info{};
+	info.struct_size = sizeof(info);
+	if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK
+	    || info.scope != NA_SCOPE_UNIX_SOCKET_LISTENER)
+		return EINVAL;
+	const bool listener_nonblock = (slot.flags & O_NONBLOCK) != 0;
+	const bool requested_nonblock = (flags & SOCK_NONBLOCK) != 0;
+	naos::system::UnixSocketListener::accept_request request{};
+	request.flags = (listener_nonblock || requested_nonblock) ? 1 : 0;
+	naos_native::call_result result;
+	int error = 0;
+	for (;;) {
+		error = naos_native::encoded_native_call(
+		    slot.handle,
+		    NA_METHOD_UNIX_SOCKET_LISTENER_ACCEPT,
+		    request,
+		    naos::system::UnixSocketListener::encode_accept_request,
+		    result
+		);
+		if (error != EAGAIN || listener_nonblock)
+			break;
+		const int sleep_error = naos_native::socket_sleep_tick();
+		if (sleep_error != 0)
+			return sleep_error;
+	}
+	if (error != 0)
+		return error;
+	naos::system::UnixSocketListener::accept_response response{};
+	if (!naos::system::UnixSocketListener::decode_accept_response(
+	        result.bytes, result.byte_count, response
+	    )
+	    || response.peer_channel.value >= result.resource_count) {
+		naos_native::destroy_result(result);
+		return EIO;
+	}
+	const na_handle_t channel = result.resources[response.peer_channel.value];
+	result.resources[response.peer_channel.value] = NA_HANDLE_INVALID;
+	naos_native::destroy_result(result);
+	const int new_fd = naos_native::allocate_fd_with_kind(
+	    channel,
+	    O_RDWR | (requested_nonblock ? O_NONBLOCK : 0),
+	    (flags & SOCK_CLOEXEC) != 0 ? FD_CLOEXEC : 0,
+	    naos_native::descriptor_kind::socket,
+	    slot.aux
+	);
+	if (new_fd < 0) {
+		_na_handle_close(channel);
+		return EMFILE;
+	}
+	if (addr_ptr != nullptr && addr_length != nullptr) {
+		const socklen_t capacity = *addr_length;
+		memset(addr_ptr, 0, capacity);
+		if (capacity >= static_cast<socklen_t>(sizeof(sa_family_t)))
+			addr_ptr->sa_family = AF_UNIX;
+		*addr_length = static_cast<socklen_t>(sizeof(sa_family_t));
+	}
+	*newfd = new_fd;
+	return 0;
+}
+
+int Sysdeps<MsgSend>::operator()(int fd, const struct msghdr *hdr, int flags, ssize_t *length) {
+	if (length == nullptr || hdr == nullptr)
+		return EFAULT;
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
+		return EBADF;
+	return naos_native::socket_send_core(slot, nullptr, 0, flags, hdr, length);
+}
+
+int Sysdeps<MsgRecv>::operator()(int fd, struct msghdr *hdr, int flags, ssize_t *length) {
+	if (length == nullptr || hdr == nullptr)
+		return EFAULT;
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
+		return EBADF;
+	return naos_native::socket_recv_core(fd, slot, nullptr, 0, flags, hdr, length);
+}
+
+int Sysdeps<Sockname>::operator()(
+    int fd, struct sockaddr *addr_ptr, socklen_t max_addr_length, socklen_t *actual_length
+) {
+	if (actual_length == nullptr)
+		return EFAULT;
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
+		return EBADF;
+	if (addr_ptr != nullptr) {
+		memset(addr_ptr, 0, max_addr_length);
+		if (max_addr_length >= static_cast<socklen_t>(sizeof(sa_family_t)))
+			addr_ptr->sa_family = AF_UNIX;
+	}
+	*actual_length = static_cast<socklen_t>(sizeof(sa_family_t));
+	return 0;
+}
+
+int Sysdeps<Peername>::operator()(
+    int fd, struct sockaddr *addr_ptr, socklen_t max_addr_length, socklen_t *actual_length
+) {
+	return sysdep<Sockname>(fd, addr_ptr, max_addr_length, actual_length);
+}
+
+int Sysdeps<Shutdown>::operator()(int fd, int how) {
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
+		return EBADF;
+	if (how < SHUT_RD || how > SHUT_RDWR)
+		return EINVAL;
+	return 0;
+}
+
+
+extern "C" int pidfd_open(pid_t pid, unsigned int flags) {
+	if (flags != 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	na_handle_t handle = NA_HANDLE_INVALID;
+	const auto status = _na_process_handle_open(pid, &handle);
+	if (status != NA_STATUS_OK) {
+		errno = naos_native::status_errno(status);
+		return -1;
+	}
+	const int fd = naos_native::allocate_fd_with_kind(
+	    handle,
+	    O_RDONLY,
+	    0,
+	    naos_native::descriptor_kind::pidfd,
+	    static_cast<uint32_t>(pid > 0 ? pid : _s_current_pid())
+	);
+	if (fd < 0) {
+		_na_handle_close(handle);
+		errno = EMFILE;
+		return -1;
+	}
+	return fd;
+}
+
+extern "C" pid_t pidfd_getpid(int fd) {
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID
+	    || slot.kind != naos_native::descriptor_kind::pidfd) {
+		errno = EBADF;
+		return -1;
+	}
+	return static_cast<pid_t>(slot.aux);
+}
+
+extern "C" int pidfd_send_signal(
+    int pidfd, int sig, siginfo_t *info, unsigned int flags
+) {
+	(void)info;
+	if (flags != 0) {
+		errno = EINVAL;
+		return -1;
+	}
+	const auto slot = naos_native::slot_for_fd(pidfd);
+	if (slot.handle == NA_HANDLE_INVALID
+	    || slot.kind != naos_native::descriptor_kind::pidfd) {
+		errno = EBADF;
+		return -1;
+	}
+	na_signal_target_t target{};
+	target.id = slot.aux;
+	target.flags = SIGTGT_PROC;
+	const int status = _s_sigsend(&target, sig, nullptr);
+	if (status != 0) {
+		errno = naos_syscall_error(status);
+		return -1;
+	}
+	return 0;
 }
 
 pid_t Sysdeps<GetPid>::operator()() { return _s_current_pid(); }

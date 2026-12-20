@@ -91,7 +91,25 @@ struct NaosSysdepTags :
 	Poll,
 	Pselect,
 	Ptsname,
-	Pipe
+	Pipe,
+	Flock,
+	Mkfifoat,
+	Socket,
+	Socketpair,
+	Bind,
+	Connect,
+	Listen,
+	Accept,
+	MsgSend,
+	MsgRecv,
+	Sockname,
+	Peername,
+	Shutdown,
+	EventfdCreate,
+	TimerfdCreate,
+	TimerfdSettime,
+	TimerfdGettime,
+	SignalfdCreate
 {};
 
 template<typename Tag>
