@@ -8713,17 +8713,21 @@ void Sysdeps<PrepareStackCleanup>::operator()(
 [[noreturn]] void Sysdeps<ThreadExit>::operator()() {
 	Tcb *retired_tcb = naos_native::pending_thread_exit_tcb;
 	naos_native::pending_thread_exit_tcb = nullptr;
-	naos_native::loader_thread_event(NAOS_RUNTIME_THREAD_EXIT, __builtin_thread_pointer());
+	auto self = mlibc::get_current_tcb();
+	naos_native::loader_thread_event(NAOS_RUNTIME_THREAD_EXIT, self);
+
+	// Generic pthread exit publishes didExit before its last use of the TCB.
+	// A joiner on another CPU must wait until the loader slot and FS have both
+	// been retired. Switch to a stack-backed TCB before permitting reclamation.
+	Tcb exit_tcb{};
+	exit_tcb.selfPointer = &exit_tcb;
+	exit_tcb.tid = self->tid;
+	__ensure(mlibc::sysdep<::TcbSet>(&exit_tcb) == 0);
 	if (retired_tcb != nullptr) {
-		// A detached thread cannot free the TCB that still backs %fs:0: the
-		// allocator checks the current TID while releasing that allocation.
-		// Keep a minimal TCB on this non-returning syscall frame until the
-		// kernel switches away, then reap the real TCB under the same TID.
-		Tcb exit_tcb{};
-		exit_tcb.selfPointer = &exit_tcb;
-		exit_tcb.tid = retired_tcb->tid;
-		if (mlibc::sysdep<::TcbSet>(&exit_tcb) == 0)
-			destroyTcb(retired_tcb);
+		destroyTcb(retired_tcb);
+	} else {
+		__atomic_store_n(&self->didExit, 2, __ATOMIC_RELEASE);
+		mlibc::sysdep<::FutexWake>(&self->didExit, true);
 	}
 	_s_exit_thread(0);
 	__builtin_unreachable();
@@ -8749,7 +8753,12 @@ void Sysdeps<TcbDestroy>::operator()(void *tcb) {
 		naos_native::pending_thread_exit_tcb = static_cast<Tcb *>(tcb);
 		return;
 	}
-	destroyTcb(static_cast<Tcb *>(tcb));
+	auto target = static_cast<Tcb *>(tcb);
+	// didExit=1 is the generic pthread notification; didExit=2 is the NaOS
+	// exit handshake after the terminating thread has switched away from FS.
+	while (__atomic_load_n(&target->didExit, __ATOMIC_ACQUIRE) == 1)
+		mlibc::sysdep<::FutexWait>(&target->didExit, 1, nullptr);
+	destroyTcb(target);
 }
 
 int Sysdeps<Execve>::operator()(const char *path, char *const argv[], char *const envp[]) {
