@@ -22,6 +22,8 @@ struct NaosSysdepTags :
 	FutexWait,
 	FutexWake,
 	GetEntropy,
+	GetAffinity,
+	SetAffinity,
 	GetEgid,
 	GetEuid,
 	GetCwd,

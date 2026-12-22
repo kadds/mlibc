@@ -10947,6 +10947,105 @@ extern "C" int pidfd_send_signal(
 
 pid_t Sysdeps<GetPid>::operator()() { return _s_current_pid(); }
 
+int Sysdeps<GetAffinity>::operator()(pid_t pid, size_t cpusetsize, cpu_set_t *mask) {
+	using namespace mlibc::naos_native;
+	if (mask == nullptr || cpusetsize == 0)
+		return EINVAL;
+	na_handle_t proc_handle = NA_HANDLE_INVALID;
+	const auto open_status = _na_process_handle_open(pid, &proc_handle);
+	if (open_status != NA_STATUS_OK)
+		return status_errno(open_status);
+
+	native_wire_buffer wire_buffer;
+	if (wire_buffer.bytes == nullptr) {
+		_na_handle_close(proc_handle);
+		return ENOMEM;
+	}
+	auto *wire = wire_buffer.bytes;
+	constexpr auto wire_capacity = native_wire_buffer::capacity;
+	na_handle_t invocation = NA_HANDLE_INVALID;
+	na_result_frame_t result{};
+	naos::system::Process::get_cpu_affinity_request request{};
+	request.tid = 0;
+	naos::system::Process::get_cpu_affinity_response response{};
+	auto transport = make_transport();
+	const auto client = naos::system::Process::ProcessClient(transport.async(), proc_handle);
+	const auto submit_status =
+	    client.submit_get_cpu_affinity(request, nullptr, 0, &invocation, wire, wire_capacity, 0);
+	if (submit_status != NA_STATUS_OK) {
+		_na_handle_close(proc_handle);
+		return status_errno(submit_status);
+	}
+	int error = wait_service_invocation(invocation);
+	if (error == 0) {
+		const auto take_status =
+		    client.take_get_cpu_affinity(invocation, response, wire, wire_capacity, nullptr, 0, result);
+		if (take_status != NA_STATUS_OK)
+			error = status_errno(take_status);
+		else
+			error = result_errno(result);
+	}
+	_na_handle_close(invocation);
+	_na_handle_close(proc_handle);
+	if (error != 0)
+		return error;
+
+	memset(mask, 0, cpusetsize);
+	const size_t copy_bytes = cpusetsize < sizeof(uint64_t) ? cpusetsize : sizeof(uint64_t);
+	memcpy(mask, &response.cpu_mask, copy_bytes);
+	return 0;
+}
+
+int Sysdeps<SetAffinity>::operator()(pid_t pid, size_t cpusetsize, const cpu_set_t *mask) {
+	using namespace mlibc::naos_native;
+	if (mask == nullptr || cpusetsize == 0)
+		return EINVAL;
+	uint64_t cpu_mask = 0;
+	const size_t copy_bytes = cpusetsize < sizeof(uint64_t) ? cpusetsize : sizeof(uint64_t);
+	memcpy(&cpu_mask, mask, copy_bytes);
+	if (cpu_mask == 0)
+		return EINVAL;
+
+	na_handle_t proc_handle = NA_HANDLE_INVALID;
+	const auto open_status = _na_process_handle_open(pid, &proc_handle);
+	if (open_status != NA_STATUS_OK)
+		return status_errno(open_status);
+
+	native_wire_buffer wire_buffer;
+	if (wire_buffer.bytes == nullptr) {
+		_na_handle_close(proc_handle);
+		return ENOMEM;
+	}
+	auto *wire = wire_buffer.bytes;
+	constexpr auto wire_capacity = native_wire_buffer::capacity;
+	na_handle_t invocation = NA_HANDLE_INVALID;
+	na_result_frame_t result{};
+	naos::system::Process::set_cpu_affinity_request request{};
+	request.tid = 0;
+	request.cpu_mask = cpu_mask;
+	naos::system::Process::set_cpu_affinity_response response{};
+	auto transport = make_transport();
+	const auto client = naos::system::Process::ProcessClient(transport.async(), proc_handle);
+	const auto submit_status =
+	    client.submit_set_cpu_affinity(request, nullptr, 0, &invocation, wire, wire_capacity, 0);
+	if (submit_status != NA_STATUS_OK) {
+		_na_handle_close(proc_handle);
+		return status_errno(submit_status);
+	}
+	int error = wait_service_invocation(invocation);
+	if (error == 0) {
+		const auto take_status =
+		    client.take_set_cpu_affinity(invocation, response, wire, wire_capacity, nullptr, 0, result);
+		if (take_status != NA_STATUS_OK)
+			error = status_errno(take_status);
+		else
+			error = result_errno(result);
+	}
+	_na_handle_close(invocation);
+	_na_handle_close(proc_handle);
+	return error;
+}
+
 // The NaOS mlibc profile does not enable the optional glibc surface, but
 // BusyBox and a few POSIX consumers still use the standard variadic ioctl
 // entry point. Keep that ABI shim here and route it through the typed TTY
