@@ -1743,6 +1743,18 @@ int update_status_flags(int fd, int flags) {
 	return 0;
 }
 
+bool other_fd_references_handle(na_handle_t handle, int skip_fd) {
+	if (handle == NA_HANDLE_INVALID)
+		return false;
+	for (int candidate = 0; candidate < max_fds; candidate++) {
+		if (candidate == skip_fd)
+			continue;
+		if (fd_slots[candidate].handle == handle)
+			return true;
+	}
+	return false;
+}
+
 int allocate_fd(
     na_handle_t handle,
     int flags,
@@ -1792,7 +1804,11 @@ int close_fd(int fd) {
 	} else {
 		// File/Directory handles can be shared with dup'ed descriptors or the
 		// cwd/root bindings; close the native handle only with the last owner.
+		// Bootstrap stdio can also put the same kernel-view handle in several
+		// fds (stdout/stderr), so check remaining slots as a last line of defense.
 		close_handle = shared_release(handle);
+		if (close_handle && other_fd_references_handle(handle, fd))
+			close_handle = false;
 	}
 	unlock_fds();
 	const auto close_status = close_handle ? status_errno(_na_handle_close(handle)) : 0;
@@ -1930,6 +1946,8 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 			}
 		} else {
 			close_old = shared_release(old);
+			if (close_old && other_fd_references_handle(old, requested_fd))
+				close_old = false;
 		}
 		unlock_fds();
 		if (close_old)

@@ -378,9 +378,16 @@ int abstract_file::_write_back() {
 		if(__io_offset != __dirty_begin) {
 			__ensure(__dirty_begin - __io_offset > 0);
 			off_t new_offset;
-			if(int e = io_seek(off_t(__dirty_begin) - off_t(__io_offset), SEEK_CUR, &new_offset); e)
-				return e;
-			__io_offset = __dirty_begin;
+			if(int e = io_seek(off_t(__dirty_begin) - off_t(__io_offset), SEEK_CUR, &new_offset); e) {
+				if(e == ESPIPE) {
+					_type = stream_type::pipe_like;
+					__io_offset = __dirty_begin;
+				} else {
+					return e;
+				}
+			} else {
+				__io_offset = __dirty_begin;
+			}
 		}
 	}else{
 		__ensure(_type == stream_type::pipe_like);
@@ -412,6 +419,12 @@ int abstract_file::_save_pos() {
 		off_t new_offset;
 		auto seek_offset = (off_t(__offset) - off_t(__io_offset));
 		if (int e = io_seek(seek_offset, SEEK_CUR, &new_offset); e) {
+			if(e == ESPIPE) {
+				// A descriptor can be redirected from a file to a stream by
+				// dup2() after the FILE's initial type was cached.
+				_type = stream_type::pipe_like;
+				return 0;
+			}
 			__status_bits |= __MLIBC_ERROR_BIT;
 			if(!mlibc::processIsExiting.load(std::memory_order_relaxed))
 				mlibc::infoLogger() << "hit io_seek() error " << e << frg::endlog;
