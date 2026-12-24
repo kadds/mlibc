@@ -31,8 +31,15 @@
 #include <naos/generated/system/PseudoDevice.hpp>
 #include <naos/generated/system/RtcClock.hpp>
 #include <naos/generated/system/SharedMemoryManager.hpp>
+#include <arpa/inet.h>
+#include <naos/generated/system/NetStack.hpp>
+#include <naos/generated/system/TcpListener.hpp>
+#include <naos/generated/system/TcpStream.hpp>
+#include <naos/generated/system/UdpSocket.hpp>
 #include <naos/generated/system/UnixSocketListener.hpp>
 #include <naos/generated/system/UnixSocketManager.hpp>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <naos/generated/system/Process_client.hpp>
 #include <naos/generated/system/ServiceDirectory_client.hpp>
 #include <naos/generated/system/Stream.hpp>
@@ -347,6 +354,16 @@ struct fd_slot {
 	na_handle_t write_handle = NA_HANDLE_INVALID;
 	bool fifo = false;
 	socket_stream_buffer *socket_buffer = nullptr;
+	// AF_INET / AF_UNIX socket domain and dual epoll eventfd handles.
+	uint16_t sock_domain = 0;
+	na_handle_t sock_rx_event = NA_HANDLE_INVALID;
+	na_handle_t sock_tx_event = NA_HANDLE_INVALID;
+	// Pending options set before SOCK_STREAM materializes into TcpListener/TcpStream.
+	// bits: 0=SO_REUSEADDR, 1=IPV6_V6ONLY, 2=TCP_NODELAY, 3=SO_RCVTIMEO, 4=SO_SNDTIMEO
+	uint8_t sock_pending_opts = 0;
+	uint8_t sock_opt_flags = 0;
+	uint64_t sock_rcvtimeo_ms = 0;
+	uint64_t sock_sndtimeo_ms = 0;
 };
 
 struct socket_stream_buffer {
@@ -1788,6 +1805,8 @@ int close_fd(int fd) {
 	const auto job_control = fd_slots[fd].job_control;
 	const auto write_handle = fd_slots[fd].write_handle;
 	const auto socket_buffer = fd_slots[fd].socket_buffer;
+	const auto sock_rx_event = fd_slots[fd].sock_rx_event;
+	const auto sock_tx_event = fd_slots[fd].sock_tx_event;
 	const bool terminal = fd_slots[fd].terminal;
 	fd_slots[fd] = {};
 	bool close_handle = true;
@@ -1814,6 +1833,10 @@ int close_fd(int fd) {
 	const auto close_status = close_handle ? status_errno(_na_handle_close(handle)) : 0;
 	if (write_handle != NA_HANDLE_INVALID && write_handle != handle)
 		(void)_na_handle_close(write_handle);
+	if (sock_rx_event != NA_HANDLE_INVALID)
+		(void)_na_handle_close(sock_rx_event);
+	if (sock_tx_event != NA_HANDLE_INVALID)
+		(void)_na_handle_close(sock_tx_event);
 	if (close_job_control && job_control != NA_HANDLE_INVALID)
 		(void)_na_handle_close(job_control);
 	socket_buffer_release(socket_buffer);
@@ -1840,6 +1863,13 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 	const na_handle_t source_write_handle = fd_slots[fd].write_handle;
 	const bool source_fifo = fd_slots[fd].fifo;
 	auto *source_socket_buffer = fd_slots[fd].socket_buffer;
+	const uint16_t source_sock_domain = fd_slots[fd].sock_domain;
+	const na_handle_t source_sock_rx = fd_slots[fd].sock_rx_event;
+	const na_handle_t source_sock_tx = fd_slots[fd].sock_tx_event;
+	const uint8_t source_sock_pending_opts = fd_slots[fd].sock_pending_opts;
+	const uint8_t source_sock_opt_flags = fd_slots[fd].sock_opt_flags;
+	const uint64_t source_sock_rcvtimeo_ms = fd_slots[fd].sock_rcvtimeo_ms;
+	const uint64_t source_sock_sndtimeo_ms = fd_slots[fd].sock_sndtimeo_ms;
 	// Classify under the lock: File/Directory descriptors share the native
 	// handle via runtime refcounting; terminals share by convention; other
 	// scopes keep kernel duplicates.
@@ -1849,6 +1879,8 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 	na_handle_t duplicate = NA_HANDLE_INVALID;
 	na_handle_t job_duplicate = NA_HANDLE_INVALID;
 	na_handle_t write_duplicate = NA_HANDLE_INVALID;
+	na_handle_t sock_rx_duplicate = NA_HANDLE_INVALID;
+	na_handle_t sock_tx_duplicate = NA_HANDLE_INVALID;
 	bool shared_handle = false;
 	if (source_terminal) {
 		// POSIX dup shares the same open-description within one process.
@@ -1902,18 +1934,53 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 			return -status_errno(write_status);
 		}
 	}
+	if (source_sock_rx != NA_HANDLE_INVALID) {
+		const auto rx_status = _na_handle_duplicate(source_sock_rx, 0, &sock_rx_duplicate);
+		if (rx_status != NA_STATUS_OK) {
+			discard_duplicate();
+			if (write_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(write_duplicate);
+			if (job_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(job_duplicate);
+			return -status_errno(rx_status);
+		}
+	}
+	if (source_sock_tx != NA_HANDLE_INVALID) {
+		const auto tx_status = _na_handle_duplicate(source_sock_tx, 0, &sock_tx_duplicate);
+		if (tx_status != NA_STATUS_OK) {
+			discard_duplicate();
+			if (sock_rx_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(sock_rx_duplicate);
+			if (write_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(write_duplicate);
+			if (job_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(job_duplicate);
+			return -status_errno(tx_status);
+		}
+	}
 	socket_buffer_retain(source_socket_buffer);
 
 	if (requested_fd >= 0) {
 		if (requested_fd >= max_fds || requested_fd == fd) {
 			if (!source_terminal)
 				discard_duplicate();
+			if (write_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(write_duplicate);
+			if (sock_rx_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(sock_rx_duplicate);
+			if (sock_tx_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(sock_tx_duplicate);
+			if (!source_terminal && job_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(job_duplicate);
+			socket_buffer_release(source_socket_buffer);
 			return requested_fd == fd ? requested_fd : -EBADF;
 		}
 		lock_fds();
 		const auto old = fd_slots[requested_fd].handle;
 		const auto old_job = fd_slots[requested_fd].job_control;
 		const auto old_write = fd_slots[requested_fd].write_handle;
+		const auto old_sock_rx = fd_slots[requested_fd].sock_rx_event;
+		const auto old_sock_tx = fd_slots[requested_fd].sock_tx_event;
 		auto *old_socket_buffer = fd_slots[requested_fd].socket_buffer;
 		const bool old_terminal = fd_slots[requested_fd].terminal;
 		fd_slots[requested_fd] = {
@@ -1933,6 +2000,13 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 		fd_slots[requested_fd].write_handle = write_duplicate;
 		fd_slots[requested_fd].fifo = source_fifo;
 		fd_slots[requested_fd].socket_buffer = source_socket_buffer;
+		fd_slots[requested_fd].sock_domain = source_sock_domain;
+		fd_slots[requested_fd].sock_rx_event = sock_rx_duplicate;
+		fd_slots[requested_fd].sock_tx_event = sock_tx_duplicate;
+		fd_slots[requested_fd].sock_pending_opts = source_sock_pending_opts;
+		fd_slots[requested_fd].sock_opt_flags = source_sock_opt_flags;
+		fd_slots[requested_fd].sock_rcvtimeo_ms = source_sock_rcvtimeo_ms;
+		fd_slots[requested_fd].sock_sndtimeo_ms = source_sock_sndtimeo_ms;
 		bool close_old = old != NA_HANDLE_INVALID;
 		bool close_old_job = old_job != NA_HANDLE_INVALID;
 		if (old_terminal) {
@@ -1954,6 +2028,10 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 			_na_handle_close(old);
 		if (old_write != NA_HANDLE_INVALID && old_write != old)
 			_na_handle_close(old_write);
+		if (old_sock_rx != NA_HANDLE_INVALID)
+			_na_handle_close(old_sock_rx);
+		if (old_sock_tx != NA_HANDLE_INVALID)
+			_na_handle_close(old_sock_tx);
 		if (close_old_job)
 			_na_handle_close(old_job);
 		socket_buffer_release(old_socket_buffer);
@@ -1966,13 +2044,30 @@ int duplicate_fd(int fd, int requested_fd, int requested_fd_flags = 0) {
 	if (new_fd < 0) {
 		if (!source_terminal)
 			discard_duplicate();
+		if (write_duplicate != NA_HANDLE_INVALID)
+			_na_handle_close(write_duplicate);
+		if (sock_rx_duplicate != NA_HANDLE_INVALID)
+			_na_handle_close(sock_rx_duplicate);
+		if (sock_tx_duplicate != NA_HANDLE_INVALID)
+			_na_handle_close(sock_tx_duplicate);
+		if (!source_terminal && job_duplicate != NA_HANDLE_INVALID)
+			_na_handle_close(job_duplicate);
+		socket_buffer_release(source_socket_buffer);
 		return -EMFILE;
 	}
 	lock_fds();
+	fd_slots[new_fd].kind = source_kind;
 	fd_slots[new_fd].aux = source_aux;
 	fd_slots[new_fd].write_handle = write_duplicate;
 	fd_slots[new_fd].fifo = source_fifo;
 	fd_slots[new_fd].socket_buffer = source_socket_buffer;
+	fd_slots[new_fd].sock_domain = source_sock_domain;
+	fd_slots[new_fd].sock_rx_event = sock_rx_duplicate;
+	fd_slots[new_fd].sock_tx_event = sock_tx_duplicate;
+	fd_slots[new_fd].sock_pending_opts = source_sock_pending_opts;
+	fd_slots[new_fd].sock_opt_flags = source_sock_opt_flags;
+	fd_slots[new_fd].sock_rcvtimeo_ms = source_sock_rcvtimeo_ms;
+	fd_slots[new_fd].sock_sndtimeo_ms = source_sock_sndtimeo_ms;
 	if (source_terminal) {
 		fd_slots[new_fd].tostop = source_tostop;
 		fd_slots[new_fd].pty_number = source_pty_number;
@@ -2005,12 +2100,21 @@ int duplicate_fd_min(int fd, int minimum, int new_fd_flags) {
 	const na_handle_t source_write_handle = fd_slots[fd].write_handle;
 	const bool source_fifo = fd_slots[fd].fifo;
 	auto *source_socket_buffer = fd_slots[fd].socket_buffer;
+	const uint16_t source_sock_domain = fd_slots[fd].sock_domain;
+	const na_handle_t source_sock_rx = fd_slots[fd].sock_rx_event;
+	const na_handle_t source_sock_tx = fd_slots[fd].sock_tx_event;
+	const uint8_t source_sock_pending_opts = fd_slots[fd].sock_pending_opts;
+	const uint8_t source_sock_opt_flags = fd_slots[fd].sock_opt_flags;
+	const uint64_t source_sock_rcvtimeo_ms = fd_slots[fd].sock_rcvtimeo_ms;
+	const uint64_t source_sock_sndtimeo_ms = fd_slots[fd].sock_sndtimeo_ms;
 	const bool source_sharable = !source_terminal && handle_is_sharable_binding(source);
 	unlock_fds();
 
 	na_handle_t duplicate = NA_HANDLE_INVALID;
 	na_handle_t job_duplicate = NA_HANDLE_INVALID;
 	na_handle_t write_duplicate = NA_HANDLE_INVALID;
+	na_handle_t sock_rx_duplicate = NA_HANDLE_INVALID;
+	na_handle_t sock_tx_duplicate = NA_HANDLE_INVALID;
 	bool shared_handle = false;
 	if (source_terminal) {
 		duplicate = source;
@@ -2054,6 +2158,30 @@ int duplicate_fd_min(int fd, int minimum, int new_fd_flags) {
 			return -status_errno(write_status);
 		}
 	}
+	if (source_sock_rx != NA_HANDLE_INVALID) {
+		const auto rx_status = _na_handle_duplicate(source_sock_rx, 0, &sock_rx_duplicate);
+		if (rx_status != NA_STATUS_OK) {
+			discard_duplicate();
+			if (write_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(write_duplicate);
+			if (job_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(job_duplicate);
+			return -status_errno(rx_status);
+		}
+	}
+	if (source_sock_tx != NA_HANDLE_INVALID) {
+		const auto tx_status = _na_handle_duplicate(source_sock_tx, 0, &sock_tx_duplicate);
+		if (tx_status != NA_STATUS_OK) {
+			discard_duplicate();
+			if (sock_rx_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(sock_rx_duplicate);
+			if (write_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(write_duplicate);
+			if (job_duplicate != NA_HANDLE_INVALID)
+				_na_handle_close(job_duplicate);
+			return -status_errno(tx_status);
+		}
+	}
 	socket_buffer_retain(source_socket_buffer);
 	lock_fds();
 	int new_fd = -1;
@@ -2076,6 +2204,13 @@ int duplicate_fd_min(int fd, int minimum, int new_fd_flags) {
 			fd_slots[candidate].write_handle = write_duplicate;
 			fd_slots[candidate].fifo = source_fifo;
 			fd_slots[candidate].socket_buffer = source_socket_buffer;
+			fd_slots[candidate].sock_domain = source_sock_domain;
+			fd_slots[candidate].sock_rx_event = sock_rx_duplicate;
+			fd_slots[candidate].sock_tx_event = sock_tx_duplicate;
+			fd_slots[candidate].sock_pending_opts = source_sock_pending_opts;
+			fd_slots[candidate].sock_opt_flags = source_sock_opt_flags;
+			fd_slots[candidate].sock_rcvtimeo_ms = source_sock_rcvtimeo_ms;
+			fd_slots[candidate].sock_sndtimeo_ms = source_sock_sndtimeo_ms;
 			new_fd = candidate;
 			break;
 		}
@@ -2085,6 +2220,10 @@ int duplicate_fd_min(int fd, int minimum, int new_fd_flags) {
 		discard_duplicate();
 		if (write_duplicate != NA_HANDLE_INVALID)
 			_na_handle_close(write_duplicate);
+		if (sock_rx_duplicate != NA_HANDLE_INVALID)
+			_na_handle_close(sock_rx_duplicate);
+		if (sock_tx_duplicate != NA_HANDLE_INVALID)
+			_na_handle_close(sock_tx_duplicate);
 		if (job_duplicate != NA_HANDLE_INVALID)
 			_na_handle_close(job_duplicate);
 		socket_buffer_release(source_socket_buffer);
@@ -8157,6 +8296,31 @@ retry_terminal_watch:
 			continue;
 		}
 		if (!slot.terminal) {
+			if (slot.kind == naos_native::descriptor_kind::socket
+			    && (slot.sock_domain == AF_INET || slot.sock_domain == AF_INET6)) {
+				if ((fds[i].events & (POLLIN | POLLPRI)) != 0
+				    && slot.sock_rx_event != NA_HANDLE_INVALID) {
+					na_handle_info_t rx_info{};
+					rx_info.struct_size = sizeof(rx_info);
+					if (_na_handle_get_info(slot.sock_rx_event, &rx_info) == NA_STATUS_OK
+					    && (rx_info.signals & NA_SIGNAL_READABLE) != 0)
+						fds[i].revents |= POLLIN;
+					else
+						append_wait(slot.sock_rx_event, NA_EPOLL_EVENT_READABLE);
+				}
+				if ((fds[i].events & POLLOUT) != 0 && slot.sock_tx_event != NA_HANDLE_INVALID) {
+					na_handle_info_t tx_info{};
+					tx_info.struct_size = sizeof(tx_info);
+					if (_na_handle_get_info(slot.sock_tx_event, &tx_info) == NA_STATUS_OK
+					    && (tx_info.signals & NA_SIGNAL_READABLE) != 0)
+						fds[i].revents |= POLLOUT;
+					else
+						append_wait(slot.sock_tx_event, NA_EPOLL_EVENT_READABLE);
+				}
+				if (fds[i].revents != 0)
+					ready++;
+				continue;
+			}
 			na_handle_info_t info{};
 			info.struct_size = sizeof(info);
 			const auto status = _na_handle_get_info(slot.handle, &info);
@@ -8406,6 +8570,27 @@ retry_terminal_watch:
 				} else
 					retry_terminal_watch = true;
 				terminal_cancel_and_close(entry);
+				continue;
+			}
+			if (slot.kind == naos_native::descriptor_kind::socket
+			    && (slot.sock_domain == AF_INET || slot.sock_domain == AF_INET6)) {
+				if ((fds[i].events & (POLLIN | POLLPRI)) != 0
+				    && slot.sock_rx_event != NA_HANDLE_INVALID) {
+					na_handle_info_t rx_info{};
+					rx_info.struct_size = sizeof(rx_info);
+					if (_na_handle_get_info(slot.sock_rx_event, &rx_info) == NA_STATUS_OK
+					    && (rx_info.signals & NA_SIGNAL_READABLE) != 0)
+						fds[i].revents |= POLLIN;
+				}
+				if ((fds[i].events & POLLOUT) != 0 && slot.sock_tx_event != NA_HANDLE_INVALID) {
+					na_handle_info_t tx_info{};
+					tx_info.struct_size = sizeof(tx_info);
+					if (_na_handle_get_info(slot.sock_tx_event, &tx_info) == NA_STATUS_OK
+					    && (tx_info.signals & NA_SIGNAL_READABLE) != 0)
+						fds[i].revents |= POLLOUT;
+				}
+				if (fds[i].revents != 0)
+					ready++;
 				continue;
 			}
 			na_handle_info_t info{};
@@ -10332,10 +10517,520 @@ static int socket_send_core(
 	return result;
 }
 
+static int inet_connect_net_stack(na_handle_t &out_handle) {
+	return connect_named_service(
+	    "naos://system/net",
+	    &naos::system::NetStack::protocol_uuid,
+	    naos::system::NetStack::revision,
+	    naos::system::NetStack::features,
+	    out_handle
+	);
+}
+
+static inline bool is_inet_domain(int domain) {
+	return domain == AF_INET || domain == AF_INET6;
+}
+
+template <typename AddrT>
+static int inet_sockaddr_to_naos(const struct sockaddr *addr, socklen_t len, AddrT &out) {
+	out = {};
+	if (addr == nullptr)
+		return EFAULT;
+	if (len < static_cast<socklen_t>(sizeof(sa_family_t)))
+		return EINVAL;
+	if (addr->sa_family == AF_INET) {
+		if (len < static_cast<socklen_t>(sizeof(struct sockaddr_in)))
+			return EINVAL;
+		const auto *in = reinterpret_cast<const struct sockaddr_in *>(addr);
+		out.ip.family = 4;
+		memcpy(out.ip.bytes.data(), &in->sin_addr.s_addr, 4);
+		out.port = ntohs(in->sin_port);
+		out.scope_id = 0;
+		return 0;
+	}
+	if (addr->sa_family == AF_INET6) {
+		if (len < static_cast<socklen_t>(sizeof(struct sockaddr_in6)))
+			return EINVAL;
+		const auto *in6 = reinterpret_cast<const struct sockaddr_in6 *>(addr);
+		out.ip.family = 6;
+		memcpy(out.ip.bytes.data(), &in6->sin6_addr.s6_addr, 16);
+		out.port = ntohs(in6->sin6_port);
+		out.scope_id = static_cast<uint16_t>(in6->sin6_scope_id);
+		return 0;
+	}
+	return EAFNOSUPPORT;
+}
+
+template <typename AddrT>
+static void inet_naos_to_sockaddr(
+    const AddrT &in, struct sockaddr *addr, socklen_t max_len, socklen_t *actual_len
+) {
+	if (in.ip.family == 6) {
+		struct sockaddr_in6 sin6{};
+		sin6.sin6_family = AF_INET6;
+		sin6.sin6_port = htons(in.port);
+		sin6.sin6_scope_id = in.scope_id;
+		memcpy(&sin6.sin6_addr.s6_addr, in.ip.bytes.data(), 16);
+		if (addr != nullptr && max_len > 0) {
+			const size_t copy = max_len < static_cast<socklen_t>(sizeof(sin6))
+			    ? static_cast<size_t>(max_len)
+			    : sizeof(sin6);
+			memcpy(addr, &sin6, copy);
+		}
+		if (actual_len != nullptr)
+			*actual_len = static_cast<socklen_t>(sizeof(sin6));
+		return;
+	}
+	struct sockaddr_in sin{};
+	sin.sin_family = AF_INET;
+	sin.sin_port = htons(in.port);
+	if (in.ip.family == 4)
+		memcpy(&sin.sin_addr.s_addr, in.ip.bytes.data(), 4);
+	if (addr != nullptr && max_len > 0) {
+		const size_t copy =
+		    max_len < static_cast<socklen_t>(sizeof(sin)) ? static_cast<size_t>(max_len) : sizeof(sin);
+		memcpy(addr, &sin, copy);
+	}
+	if (actual_len != nullptr)
+		*actual_len = static_cast<socklen_t>(sizeof(sin));
+}
+
+static int inet_open_typed_socket(
+    uint64_t method,
+    uint32_t family,
+    na_handle_t &out_sock,
+    na_handle_t &out_rx,
+    na_handle_t &out_tx
+) {
+	out_sock = NA_HANDLE_INVALID;
+	out_rx = NA_HANDLE_INVALID;
+	out_tx = NA_HANDLE_INVALID;
+	na_handle_t stack = NA_HANDLE_INVALID;
+	int error = inet_connect_net_stack(stack);
+	if (error != 0)
+		return error;
+	call_result result;
+	if (method == NAOIDL_NET_STACK_METHOD_OPEN_TCP_STREAM) {
+		naos::system::NetStack::open_tcp_stream_request req{};
+		req.family = family;
+		error = encoded_native_call(
+		    stack, method, req, naos::system::NetStack::encode_open_tcp_stream_request, result
+		);
+		(void)_na_handle_close(stack);
+		if (error != 0)
+			return error;
+		naos::system::NetStack::open_tcp_stream_response resp{};
+		if (!naos::system::NetStack::decode_open_tcp_stream_response(
+		        result.bytes, result.byte_count, resp
+		    )
+		    || resp.stream.value >= result.resource_count
+		    || resp.rx_event.value >= result.resource_count
+		    || resp.tx_event.value >= result.resource_count) {
+			destroy_result(result);
+			return EIO;
+		}
+		out_sock = result.resources[resp.stream.value];
+		result.resources[resp.stream.value] = NA_HANDLE_INVALID;
+		out_rx = result.resources[resp.rx_event.value];
+		result.resources[resp.rx_event.value] = NA_HANDLE_INVALID;
+		out_tx = result.resources[resp.tx_event.value];
+		result.resources[resp.tx_event.value] = NA_HANDLE_INVALID;
+		destroy_result(result);
+		return 0;
+	}
+	if (method == NAOIDL_NET_STACK_METHOD_OPEN_TCP_LISTENER) {
+		naos::system::NetStack::open_tcp_listener_request req{};
+		req.family = family;
+		error = encoded_native_call(
+		    stack, method, req, naos::system::NetStack::encode_open_tcp_listener_request, result
+		);
+		(void)_na_handle_close(stack);
+		if (error != 0)
+			return error;
+		naos::system::NetStack::open_tcp_listener_response resp{};
+		if (!naos::system::NetStack::decode_open_tcp_listener_response(
+		        result.bytes, result.byte_count, resp
+		    )
+		    || resp.listener.value >= result.resource_count
+		    || resp.rx_event.value >= result.resource_count) {
+			destroy_result(result);
+			return EIO;
+		}
+		out_sock = result.resources[resp.listener.value];
+		result.resources[resp.listener.value] = NA_HANDLE_INVALID;
+		out_rx = result.resources[resp.rx_event.value];
+		result.resources[resp.rx_event.value] = NA_HANDLE_INVALID;
+		destroy_result(result);
+		return 0;
+	}
+	naos::system::NetStack::open_udp_socket_request req{};
+	req.family = family;
+	error = encoded_native_call(
+	    stack, method, req, naos::system::NetStack::encode_open_udp_socket_request, result
+	);
+	(void)_na_handle_close(stack);
+	if (error != 0)
+		return error;
+	naos::system::NetStack::open_udp_socket_response resp{};
+	if (!naos::system::NetStack::decode_open_udp_socket_response(
+	        result.bytes, result.byte_count, resp
+	    )
+	    || resp.socket.value >= result.resource_count
+	    || resp.rx_event.value >= result.resource_count
+	    || resp.tx_event.value >= result.resource_count) {
+		destroy_result(result);
+		return EIO;
+	}
+	out_sock = result.resources[resp.socket.value];
+	result.resources[resp.socket.value] = NA_HANDLE_INVALID;
+	out_rx = result.resources[resp.rx_event.value];
+	result.resources[resp.rx_event.value] = NA_HANDLE_INVALID;
+	out_tx = result.resources[resp.tx_event.value];
+	result.resources[resp.tx_event.value] = NA_HANDLE_INVALID;
+	destroy_result(result);
+	return 0;
+}
+
+static void inet_apply_pending_opts(int fd, na_handle_t handle, uint32_t scope) {
+	lock_fds();
+	if (fd < 0 || fd >= max_fds) {
+		unlock_fds();
+		return;
+	}
+	const uint8_t pending = fd_slots[fd].sock_pending_opts;
+	const uint8_t flags = fd_slots[fd].sock_opt_flags;
+	const uint64_t rcv_ms = fd_slots[fd].sock_rcvtimeo_ms;
+	const uint64_t snd_ms = fd_slots[fd].sock_sndtimeo_ms;
+	fd_slots[fd].sock_pending_opts = 0;
+	unlock_fds();
+	if (pending == 0)
+		return;
+	if (scope == NAOIDL_TCP_LISTENER_SCOPE) {
+		if ((pending & (1u << 0)) != 0) {
+			naos::system::TcpListener::set_option_request req{1, (flags & (1u << 0)) != 0 ? 1ULL : 0ULL};
+			call_result r;
+			(void)encoded_native_call(
+			    handle, NAOIDL_TCP_LISTENER_METHOD_SET_OPTION, req,
+			    naos::system::TcpListener::encode_set_option_request, r
+			);
+			destroy_result(r);
+		}
+		if ((pending & (1u << 1)) != 0) {
+			naos::system::TcpListener::set_option_request req{2, (flags & (1u << 1)) != 0 ? 1ULL : 0ULL};
+			call_result r;
+			(void)encoded_native_call(
+			    handle, NAOIDL_TCP_LISTENER_METHOD_SET_OPTION, req,
+			    naos::system::TcpListener::encode_set_option_request, r
+			);
+			destroy_result(r);
+		}
+	} else if (scope == NAOIDL_TCP_STREAM_SCOPE) {
+		if ((pending & (1u << 2)) != 0) {
+			naos::system::TcpStream::set_option_request req{1, (flags & (1u << 2)) != 0 ? 1ULL : 0ULL};
+			call_result r;
+			(void)encoded_native_call(
+			    handle, NAOIDL_TCP_STREAM_METHOD_SET_OPTION, req,
+			    naos::system::TcpStream::encode_set_option_request, r
+			);
+			destroy_result(r);
+		}
+		if ((pending & (1u << 3)) != 0) {
+			naos::system::TcpStream::set_option_request req{3, rcv_ms};
+			call_result r;
+			(void)encoded_native_call(
+			    handle, NAOIDL_TCP_STREAM_METHOD_SET_OPTION, req,
+			    naos::system::TcpStream::encode_set_option_request, r
+			);
+			destroy_result(r);
+		}
+		if ((pending & (1u << 4)) != 0) {
+			naos::system::TcpStream::set_option_request req{4, snd_ms};
+			call_result r;
+			(void)encoded_native_call(
+			    handle, NAOIDL_TCP_STREAM_METHOD_SET_OPTION, req,
+			    naos::system::TcpStream::encode_set_option_request, r
+			);
+			destroy_result(r);
+		}
+	}
+}
+
+static int inet_replace_fd_handles(
+    int fd, na_handle_t new_handle, na_handle_t new_rx, na_handle_t new_tx
+) {
+	lock_fds();
+	if (fd < 0 || fd >= max_fds || fd_slots[fd].kind != descriptor_kind::socket) {
+		unlock_fds();
+		if (new_handle != NA_HANDLE_INVALID)
+			(void)_na_handle_close(new_handle);
+		if (new_rx != NA_HANDLE_INVALID)
+			(void)_na_handle_close(new_rx);
+		if (new_tx != NA_HANDLE_INVALID)
+			(void)_na_handle_close(new_tx);
+		return EBADF;
+	}
+	const na_handle_t old_h = fd_slots[fd].handle;
+	const na_handle_t old_rx = fd_slots[fd].sock_rx_event;
+	const na_handle_t old_tx = fd_slots[fd].sock_tx_event;
+	fd_slots[fd].handle = new_handle;
+	fd_slots[fd].sock_rx_event = new_rx;
+	fd_slots[fd].sock_tx_event = new_tx;
+	unlock_fds();
+	if (old_h != NA_HANDLE_INVALID && old_h != new_handle)
+		(void)_na_handle_close(old_h);
+	if (old_rx != NA_HANDLE_INVALID && old_rx != new_rx)
+		(void)_na_handle_close(old_rx);
+	if (old_tx != NA_HANDLE_INVALID && old_tx != new_tx)
+		(void)_na_handle_close(old_tx);
+	return 0;
+}
+
+static int inet_socket_send(
+    const fd_slot &slot,
+    const void *buf,
+    size_t count,
+    int flags,
+    const struct msghdr *hdr,
+    ssize_t *written_out
+) {
+	*written_out = 0;
+	const uint32_t net_flags =
+	    ((slot.flags & O_NONBLOCK) != 0 || (flags & MSG_DONTWAIT) != 0) ? 1u : 0u;
+	size_t total_len = count;
+	if (hdr != nullptr) {
+		total_len = 0;
+		for (size_t i = 0; i < hdr->msg_iovlen; i++)
+			total_len += hdr->msg_iov[i].iov_len;
+	}
+	const size_t chunk = total_len > 65536 ? 65536 : total_len;
+
+	na_handle_info_t info{};
+	info.struct_size = sizeof(info);
+	if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK)
+		return EBADF;
+
+	if (info.scope == NAOIDL_TCP_STREAM_SCOPE) {
+		naos::system::TcpStream::write_request req{};
+		req.size = chunk;
+		req.flags = net_flags;
+		na_resource_disposition_t disp{};
+		int error = attach_bulk_region(req, chunk == 0 ? 1 : chunk, disp);
+		if (error != 0)
+			return error;
+		if (hdr != nullptr) {
+			size_t copied = 0;
+			for (size_t i = 0; i < hdr->msg_iovlen && copied < chunk; i++) {
+				const size_t take =
+				    hdr->msg_iov[i].iov_len < (chunk - copied) ? hdr->msg_iov[i].iov_len : (chunk - copied);
+				if (take > 0) {
+					memcpy(static_cast<uint8_t *>(thread_bulk_region.address) + copied, hdr->msg_iov[i].iov_base, take);
+					copied += take;
+				}
+			}
+		} else if (chunk > 0) {
+			memcpy(thread_bulk_region.address, buf, chunk);
+		}
+		call_result result;
+		error = encoded_native_call_with_resources(
+		    slot.handle,
+		    NAOIDL_TCP_STREAM_METHOD_WRITE,
+		    req,
+		    naos::system::TcpStream::encode_write_request,
+		    &disp,
+		    1,
+		    result
+		);
+		if (error != 0)
+			return error;
+		naos::system::TcpStream::write_response resp{};
+		if (!naos::system::TcpStream::decode_write_response(result.bytes, result.byte_count, resp)) {
+			destroy_result(result);
+			return EIO;
+		}
+		destroy_result(result);
+		*written_out = static_cast<ssize_t>(resp.count);
+		return 0;
+	}
+
+	if (info.scope == NAOIDL_UDP_SOCKET_SCOPE) {
+		naos::system::UdpSocket::send_to_request req{};
+		if (hdr != nullptr && hdr->msg_name != nullptr && hdr->msg_namelen > 0) {
+			int aerr = inet_sockaddr_to_naos(
+			    static_cast<const struct sockaddr *>(hdr->msg_name), hdr->msg_namelen, req.remote_addr
+			);
+			if (aerr != 0)
+				return aerr;
+		}
+		req.size = chunk;
+		req.flags = net_flags;
+		na_resource_disposition_t disp{};
+		int error = attach_bulk_region(req, chunk == 0 ? 1 : chunk, disp);
+		if (error != 0)
+			return error;
+		if (hdr != nullptr) {
+			size_t copied = 0;
+			for (size_t i = 0; i < hdr->msg_iovlen && copied < chunk; i++) {
+				const size_t take =
+				    hdr->msg_iov[i].iov_len < (chunk - copied) ? hdr->msg_iov[i].iov_len : (chunk - copied);
+				if (take > 0) {
+					memcpy(static_cast<uint8_t *>(thread_bulk_region.address) + copied, hdr->msg_iov[i].iov_base, take);
+					copied += take;
+				}
+			}
+		} else if (chunk > 0) {
+			memcpy(thread_bulk_region.address, buf, chunk);
+		}
+		call_result result;
+		error = encoded_native_call_with_resources(
+		    slot.handle,
+		    NAOIDL_UDP_SOCKET_METHOD_SEND_TO,
+		    req,
+		    naos::system::UdpSocket::encode_send_to_request,
+		    &disp,
+		    1,
+		    result
+		);
+		if (error != 0)
+			return error;
+		naos::system::UdpSocket::send_to_response resp{};
+		if (!naos::system::UdpSocket::decode_send_to_response(result.bytes, result.byte_count, resp)) {
+			destroy_result(result);
+			return EIO;
+		}
+		destroy_result(result);
+		*written_out = static_cast<ssize_t>(resp.count);
+		return 0;
+	}
+	return ENOTCONN;
+}
+
+static int inet_socket_recv(
+    const fd_slot &slot,
+    void *buf,
+    size_t count,
+    int flags,
+    struct msghdr *hdr,
+    ssize_t *read_out
+) {
+	*read_out = 0;
+	uint32_t net_flags = 0;
+	if ((slot.flags & O_NONBLOCK) != 0 || (flags & MSG_DONTWAIT) != 0)
+		net_flags |= 1u;
+	if ((flags & MSG_PEEK) != 0)
+		net_flags |= 2u;
+	size_t total_len = count;
+	if (hdr != nullptr) {
+		total_len = 0;
+		for (size_t i = 0; i < hdr->msg_iovlen; i++)
+			total_len += hdr->msg_iov[i].iov_len;
+	}
+	const size_t chunk = total_len > 65536 ? 65536 : total_len;
+
+	na_handle_info_t info{};
+	info.struct_size = sizeof(info);
+	if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK)
+		return EBADF;
+
+	auto scatter_to_user = [&](size_t n) {
+		if (hdr != nullptr) {
+			size_t off = 0;
+			for (size_t i = 0; i < hdr->msg_iovlen && off < n; i++) {
+				const size_t take =
+				    hdr->msg_iov[i].iov_len < (n - off) ? hdr->msg_iov[i].iov_len : (n - off);
+				if (take > 0) {
+					memcpy(hdr->msg_iov[i].iov_base, static_cast<const uint8_t *>(thread_bulk_region.address) + off, take);
+					off += take;
+				}
+			}
+		} else if (n > 0) {
+			memcpy(buf, thread_bulk_region.address, n);
+		}
+	};
+
+	if (info.scope == NAOIDL_TCP_STREAM_SCOPE) {
+		naos::system::TcpStream::read_request req{};
+		req.size = chunk;
+		req.flags = net_flags;
+		na_resource_disposition_t disp{};
+		int error = attach_bulk_region(req, chunk == 0 ? 1 : chunk, disp);
+		if (error != 0)
+			return error;
+		call_result result;
+		error = encoded_native_call_with_resources(
+		    slot.handle,
+		    NAOIDL_TCP_STREAM_METHOD_READ,
+		    req,
+		    naos::system::TcpStream::encode_read_request,
+		    &disp,
+		    1,
+		    result
+		);
+		if (error != 0)
+			return error;
+		naos::system::TcpStream::read_response resp{};
+		if (!naos::system::TcpStream::decode_read_response(result.bytes, result.byte_count, resp)
+		    || resp.count > chunk) {
+			destroy_result(result);
+			return EIO;
+		}
+		scatter_to_user(static_cast<size_t>(resp.count));
+		destroy_result(result);
+		*read_out = static_cast<ssize_t>(resp.count);
+		return 0;
+	}
+
+	if (info.scope == NAOIDL_UDP_SOCKET_SCOPE) {
+		naos::system::UdpSocket::recv_from_request req{};
+		req.size = chunk;
+		req.flags = net_flags;
+		na_resource_disposition_t disp{};
+		int error = attach_bulk_region(req, chunk == 0 ? 1 : chunk, disp);
+		if (error != 0)
+			return error;
+		call_result result;
+		error = encoded_native_call_with_resources(
+		    slot.handle,
+		    NAOIDL_UDP_SOCKET_METHOD_RECV_FROM,
+		    req,
+		    naos::system::UdpSocket::encode_recv_from_request,
+		    &disp,
+		    1,
+		    result
+		);
+		if (error != 0)
+			return error;
+		naos::system::UdpSocket::recv_from_response resp{};
+		if (!naos::system::UdpSocket::decode_recv_from_response(
+		        result.bytes, result.byte_count, resp
+		    )
+		    || resp.count > chunk) {
+			destroy_result(result);
+			return EIO;
+		}
+		scatter_to_user(static_cast<size_t>(resp.count));
+		if (hdr != nullptr && hdr->msg_name != nullptr) {
+			socklen_t actual = 0;
+			inet_naos_to_sockaddr(
+			    resp.peer_addr,
+			    static_cast<struct sockaddr *>(hdr->msg_name),
+			    hdr->msg_namelen,
+			    &actual
+			);
+			hdr->msg_namelen = actual;
+		}
+		destroy_result(result);
+		*read_out = static_cast<ssize_t>(resp.count);
+		return 0;
+	}
+	return ENOTCONN;
+}
+
 int socket_send_impl(
     int fd, const fd_slot &slot, const void *buf, size_t count, int flags, ssize_t *written
 ) {
 	(void)fd;
+	if (is_inet_domain(slot.sock_domain))
+		return inet_socket_send(slot, buf, count, flags, nullptr, written);
 	return socket_send_core(slot, buf, count, flags, nullptr, written);
 }
 
@@ -10549,6 +11244,8 @@ static int socket_recv_core(
 int socket_recv_impl(
     int fd, const fd_slot &slot, void *buf, size_t count, int flags, ssize_t *read_out
 ) {
+	if (is_inet_domain(slot.sock_domain))
+		return inet_socket_recv(slot, buf, count, flags, nullptr, read_out);
 	return socket_recv_core(fd, slot, buf, count, flags, nullptr, read_out);
 }
 
@@ -10557,9 +11254,54 @@ int socket_recv_impl(
 int Sysdeps<Socket>::operator()(int family, int type, int protocol, int *fd) {
 	if (fd == nullptr)
 		return EFAULT;
+	const int base_type = type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
+	if (naos_native::is_inet_domain(family)) {
+		if (base_type != SOCK_STREAM && base_type != SOCK_DGRAM)
+			return ESOCKTNOSUPPORT;
+		if (protocol != 0
+		    && !(base_type == SOCK_STREAM && protocol == IPPROTO_TCP)
+		    && !(base_type == SOCK_DGRAM && protocol == IPPROTO_UDP))
+			return EPROTONOSUPPORT;
+		na_handle_t sock_h = NA_HANDLE_INVALID;
+		na_handle_t rx_ev = NA_HANDLE_INVALID;
+		na_handle_t tx_ev = NA_HANDLE_INVALID;
+		const uint32_t net_family = (family == AF_INET6) ? 6u : 4u;
+		if (base_type == SOCK_DGRAM) {
+			const int err = naos_native::inet_open_typed_socket(
+			    NAOIDL_NET_STACK_METHOD_OPEN_UDP_SOCKET, net_family, sock_h, rx_ev, tx_ev
+			);
+			if (err != 0)
+				return err;
+		} else {
+			const auto st = _na_eventfd_create(0, 0, &sock_h);
+			if (st != NA_STATUS_OK)
+				return naos_native::status_errno(st);
+		}
+		const int new_fd = naos_native::allocate_fd_with_kind(
+		    sock_h,
+		    O_RDWR | ((type & SOCK_NONBLOCK) != 0 ? O_NONBLOCK : 0),
+		    (type & SOCK_CLOEXEC) != 0 ? FD_CLOEXEC : 0,
+		    naos_native::descriptor_kind::socket,
+		    static_cast<uint32_t>(base_type)
+		);
+		if (new_fd < 0) {
+			(void)_na_handle_close(sock_h);
+			if (rx_ev != NA_HANDLE_INVALID)
+				(void)_na_handle_close(rx_ev);
+			if (tx_ev != NA_HANDLE_INVALID)
+				(void)_na_handle_close(tx_ev);
+			return EMFILE;
+		}
+		naos_native::lock_fds();
+		naos_native::fd_slots[new_fd].sock_domain = family;
+		naos_native::fd_slots[new_fd].sock_rx_event = rx_ev;
+		naos_native::fd_slots[new_fd].sock_tx_event = tx_ev;
+		naos_native::unlock_fds();
+		*fd = new_fd;
+		return 0;
+	}
 	if (family != AF_UNIX)
 		return EAFNOSUPPORT;
-	const int base_type = type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
 	if (base_type != SOCK_STREAM && base_type != SOCK_DGRAM && base_type != SOCK_SEQPACKET)
 		return ESOCKTNOSUPPORT;
 	if (protocol != 0)
@@ -10627,6 +11369,53 @@ int Sysdeps<Bind>::operator()(int fd, const struct sockaddr *addr_ptr, socklen_t
 	const auto slot = naos_native::slot_for_fd(fd);
 	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
 		return EBADF;
+	if (naos_native::is_inet_domain(slot.sock_domain)) {
+		const uint32_t net_family = (slot.sock_domain == AF_INET6) ? 6u : 4u;
+		if (slot.aux == SOCK_STREAM) {
+			naos::system::TcpListener::bind_request req{};
+			int err = naos_native::inet_sockaddr_to_naos(addr_ptr, addr_length, req.addr);
+			if (err != 0)
+				return err;
+			na_handle_t h = slot.handle;
+			na_handle_info_t info{};
+			info.struct_size = sizeof(info);
+			if (_na_handle_get_info(h, &info) != NA_STATUS_OK
+			    || info.scope != NAOIDL_TCP_LISTENER_SCOPE) {
+				na_handle_t l_h = NA_HANDLE_INVALID, rx_ev = NA_HANDLE_INVALID, tx_ev = NA_HANDLE_INVALID;
+				err = naos_native::inet_open_typed_socket(
+				    NAOIDL_NET_STACK_METHOD_OPEN_TCP_LISTENER, net_family, l_h, rx_ev, tx_ev
+				);
+				if (err != 0)
+					return err;
+				err = naos_native::inet_replace_fd_handles(fd, l_h, rx_ev, tx_ev);
+				if (err != 0)
+					return err;
+				naos_native::inet_apply_pending_opts(fd, l_h, NAOIDL_TCP_LISTENER_SCOPE);
+				h = l_h;
+			}
+			naos_native::call_result result;
+			err = naos_native::encoded_native_call(
+			    h, NAOIDL_TCP_LISTENER_METHOD_BIND, req,
+			    naos::system::TcpListener::encode_bind_request, result
+			);
+			naos_native::destroy_result(result);
+			return err;
+		}
+		if (slot.aux == SOCK_DGRAM) {
+			naos::system::UdpSocket::bind_request req{};
+			int err = naos_native::inet_sockaddr_to_naos(addr_ptr, addr_length, req.addr);
+			if (err != 0)
+				return err;
+			naos_native::call_result result;
+			err = naos_native::encoded_native_call(
+			    slot.handle, NAOIDL_UDP_SOCKET_METHOD_BIND, req,
+			    naos::system::UdpSocket::encode_bind_request, result
+			);
+			naos_native::destroy_result(result);
+			return err;
+		}
+		return EINVAL;
+	}
 	uint32_t addr_kind = 0;
 	const uint8_t *address = nullptr;
 	size_t address_length = 0;
@@ -10693,6 +11482,22 @@ int Sysdeps<Listen>::operator()(int fd, int backlog) {
 	const auto slot = naos_native::slot_for_fd(fd);
 	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
 		return EBADF;
+	if (naos_native::is_inet_domain(slot.sock_domain)) {
+		na_handle_info_t info{};
+		info.struct_size = sizeof(info);
+		if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK
+		    || info.scope != NAOIDL_TCP_LISTENER_SCOPE)
+			return EINVAL;
+		naos::system::TcpListener::listen_request req{};
+		req.backlog = backlog <= 0 ? 1 : static_cast<uint32_t>(backlog);
+		naos_native::call_result result;
+		const int err = naos_native::encoded_native_call(
+		    slot.handle, NAOIDL_TCP_LISTENER_METHOD_LISTEN, req,
+		    naos::system::TcpListener::encode_listen_request, result
+		);
+		naos_native::destroy_result(result);
+		return err;
+	}
 	na_handle_info_t info{};
 	info.struct_size = sizeof(info);
 	if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK
@@ -10716,6 +11521,54 @@ int Sysdeps<Connect>::operator()(int fd, const struct sockaddr *addr_ptr, sockle
 	const auto slot = naos_native::slot_for_fd(fd);
 	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
 		return EBADF;
+	if (naos_native::is_inet_domain(slot.sock_domain)) {
+		const uint32_t net_family = (slot.sock_domain == AF_INET6) ? 6u : 4u;
+		if (slot.aux == SOCK_STREAM) {
+			naos::system::TcpStream::connect_request req{};
+			int err = naos_native::inet_sockaddr_to_naos(addr_ptr, addr_length, req.remote_addr);
+			if (err != 0)
+				return err;
+			req.flags = (slot.flags & O_NONBLOCK) != 0 ? 1u : 0u;
+			na_handle_t h = slot.handle;
+			na_handle_info_t info{};
+			info.struct_size = sizeof(info);
+			if (_na_handle_get_info(h, &info) != NA_STATUS_OK
+			    || info.scope != NAOIDL_TCP_STREAM_SCOPE) {
+				na_handle_t s_h = NA_HANDLE_INVALID, rx_ev = NA_HANDLE_INVALID, tx_ev = NA_HANDLE_INVALID;
+				err = naos_native::inet_open_typed_socket(
+				    NAOIDL_NET_STACK_METHOD_OPEN_TCP_STREAM, net_family, s_h, rx_ev, tx_ev
+				);
+				if (err != 0)
+					return err;
+				err = naos_native::inet_replace_fd_handles(fd, s_h, rx_ev, tx_ev);
+				if (err != 0)
+					return err;
+				naos_native::inet_apply_pending_opts(fd, s_h, NAOIDL_TCP_STREAM_SCOPE);
+				h = s_h;
+			}
+			naos_native::call_result result;
+			err = naos_native::encoded_native_call(
+			    h, NAOIDL_TCP_STREAM_METHOD_CONNECT, req,
+			    naos::system::TcpStream::encode_connect_request, result
+			);
+			naos_native::destroy_result(result);
+			return err;
+		}
+		if (slot.aux == SOCK_DGRAM) {
+			naos::system::UdpSocket::connect_request req{};
+			int err = naos_native::inet_sockaddr_to_naos(addr_ptr, addr_length, req.remote_addr);
+			if (err != 0)
+				return err;
+			naos_native::call_result result;
+			err = naos_native::encoded_native_call(
+			    slot.handle, NAOIDL_UDP_SOCKET_METHOD_CONNECT, req,
+			    naos::system::UdpSocket::encode_connect_request, result
+			);
+			naos_native::destroy_result(result);
+			return err;
+		}
+		return EINVAL;
+	}
 	uint32_t addr_kind = 0;
 	const uint8_t *address = nullptr;
 	size_t address_length = 0;
@@ -10791,6 +11644,63 @@ int Sysdeps<Accept>::operator()(
 	const auto slot = naos_native::slot_for_fd(fd);
 	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
 		return EBADF;
+	if (naos_native::is_inet_domain(slot.sock_domain)) {
+		na_handle_info_t info{};
+		info.struct_size = sizeof(info);
+		if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK
+		    || info.scope != NAOIDL_TCP_LISTENER_SCOPE)
+			return EINVAL;
+		const bool nonblock = (slot.flags & O_NONBLOCK) != 0 || (flags & SOCK_NONBLOCK) != 0;
+		naos::system::TcpListener::accept_request req{};
+		req.flags = nonblock ? 1u : 0u;
+		naos_native::call_result result;
+		const int err = naos_native::encoded_native_call(
+		    slot.handle, NAOIDL_TCP_LISTENER_METHOD_ACCEPT, req,
+		    naos::system::TcpListener::encode_accept_request, result
+		);
+		if (err != 0)
+			return err;
+		naos::system::TcpListener::accept_response resp{};
+		if (!naos::system::TcpListener::decode_accept_response(
+		        result.bytes, result.byte_count, resp
+		    )
+		    || resp.stream.value >= result.resource_count
+		    || resp.rx_event.value >= result.resource_count
+		    || resp.tx_event.value >= result.resource_count) {
+			naos_native::destroy_result(result);
+			return EIO;
+		}
+		const na_handle_t s_h = result.resources[resp.stream.value];
+		result.resources[resp.stream.value] = NA_HANDLE_INVALID;
+		const na_handle_t rx_ev = result.resources[resp.rx_event.value];
+		result.resources[resp.rx_event.value] = NA_HANDLE_INVALID;
+		const na_handle_t tx_ev = result.resources[resp.tx_event.value];
+		result.resources[resp.tx_event.value] = NA_HANDLE_INVALID;
+		naos_native::destroy_result(result);
+		const int out_fd = naos_native::allocate_fd_with_kind(
+		    s_h,
+		    O_RDWR | ((flags & SOCK_NONBLOCK) != 0 ? O_NONBLOCK : 0),
+		    (flags & SOCK_CLOEXEC) != 0 ? FD_CLOEXEC : 0,
+		    naos_native::descriptor_kind::socket,
+		    static_cast<uint32_t>(SOCK_STREAM)
+		);
+		if (out_fd < 0) {
+			(void)_na_handle_close(s_h);
+			(void)_na_handle_close(rx_ev);
+			(void)_na_handle_close(tx_ev);
+			return EMFILE;
+		}
+		naos_native::lock_fds();
+		naos_native::fd_slots[out_fd].sock_domain = slot.sock_domain;
+		naos_native::fd_slots[out_fd].sock_rx_event = rx_ev;
+		naos_native::fd_slots[out_fd].sock_tx_event = tx_ev;
+		naos_native::unlock_fds();
+		if (addr_ptr != nullptr && addr_length != nullptr) {
+			naos_native::inet_naos_to_sockaddr(resp.peer_addr, addr_ptr, *addr_length, addr_length);
+		}
+		*newfd = out_fd;
+		return 0;
+	}
 	na_handle_info_t info{};
 	info.struct_size = sizeof(info);
 	if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK
@@ -10857,6 +11767,8 @@ int Sysdeps<MsgSend>::operator()(int fd, const struct msghdr *hdr, int flags, ss
 	const auto slot = naos_native::slot_for_fd(fd);
 	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
 		return EBADF;
+	if (naos_native::is_inet_domain(slot.sock_domain))
+		return naos_native::inet_socket_send(slot, nullptr, 0, flags, hdr, length);
 	return naos_native::socket_send_core(slot, nullptr, 0, flags, hdr, length);
 }
 
@@ -10866,6 +11778,8 @@ int Sysdeps<MsgRecv>::operator()(int fd, struct msghdr *hdr, int flags, ssize_t 
 	const auto slot = naos_native::slot_for_fd(fd);
 	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
 		return EBADF;
+	if (naos_native::is_inet_domain(slot.sock_domain))
+		return naos_native::inet_socket_recv(slot, nullptr, 0, flags, hdr, length);
 	return naos_native::socket_recv_core(fd, slot, nullptr, 0, flags, hdr, length);
 }
 
@@ -10877,6 +11791,74 @@ int Sysdeps<Sockname>::operator()(
 	const auto slot = naos_native::slot_for_fd(fd);
 	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
 		return EBADF;
+	if (naos_native::is_inet_domain(slot.sock_domain)) {
+		na_handle_info_t info{};
+		info.struct_size = sizeof(info);
+		if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK)
+			return EBADF;
+		naos_native::call_result result;
+		if (info.scope == NAOIDL_TCP_LISTENER_SCOPE) {
+			naos::system::TcpListener::local_addr_request req{};
+			int err = naos_native::encoded_native_call(
+			    slot.handle, NAOIDL_TCP_LISTENER_METHOD_LOCAL_ADDR, req,
+			    naos::system::TcpListener::encode_local_addr_request, result
+			);
+			if (err != 0)
+				return err;
+			naos::system::TcpListener::local_addr_response resp{};
+			if (!naos::system::TcpListener::decode_local_addr_response(
+			        result.bytes, result.byte_count, resp
+			    )) {
+				naos_native::destroy_result(result);
+				return EIO;
+			}
+			naos_native::destroy_result(result);
+			naos_native::inet_naos_to_sockaddr(resp.addr, addr_ptr, max_addr_length, actual_length);
+			return 0;
+		}
+		if (info.scope == NAOIDL_TCP_STREAM_SCOPE) {
+			naos::system::TcpStream::local_addr_request req{};
+			int err = naos_native::encoded_native_call(
+			    slot.handle, NAOIDL_TCP_STREAM_METHOD_LOCAL_ADDR, req,
+			    naos::system::TcpStream::encode_local_addr_request, result
+			);
+			if (err != 0)
+				return err;
+			naos::system::TcpStream::local_addr_response resp{};
+			if (!naos::system::TcpStream::decode_local_addr_response(
+			        result.bytes, result.byte_count, resp
+			    )) {
+				naos_native::destroy_result(result);
+				return EIO;
+			}
+			naos_native::destroy_result(result);
+			naos_native::inet_naos_to_sockaddr(resp.addr, addr_ptr, max_addr_length, actual_length);
+			return 0;
+		}
+		if (info.scope == NAOIDL_UDP_SOCKET_SCOPE) {
+			naos::system::UdpSocket::local_addr_request req{};
+			int err = naos_native::encoded_native_call(
+			    slot.handle, NAOIDL_UDP_SOCKET_METHOD_LOCAL_ADDR, req,
+			    naos::system::UdpSocket::encode_local_addr_request, result
+			);
+			if (err != 0)
+				return err;
+			naos::system::UdpSocket::local_addr_response resp{};
+			if (!naos::system::UdpSocket::decode_local_addr_response(
+			        result.bytes, result.byte_count, resp
+			    )) {
+				naos_native::destroy_result(result);
+				return EIO;
+			}
+			naos_native::destroy_result(result);
+			naos_native::inet_naos_to_sockaddr(resp.addr, addr_ptr, max_addr_length, actual_length);
+			return 0;
+		}
+		naos::system::TcpStream::NetSocketAddr empty{};
+		empty.ip.family = (slot.sock_domain == AF_INET6) ? 6u : 4u;
+		naos_native::inet_naos_to_sockaddr(empty, addr_ptr, max_addr_length, actual_length);
+		return 0;
+	}
 	if (addr_ptr != nullptr) {
 		memset(addr_ptr, 0, max_addr_length);
 		if (max_addr_length >= static_cast<socklen_t>(sizeof(sa_family_t)))
@@ -10889,6 +11871,57 @@ int Sysdeps<Sockname>::operator()(
 int Sysdeps<Peername>::operator()(
     int fd, struct sockaddr *addr_ptr, socklen_t max_addr_length, socklen_t *actual_length
 ) {
+	if (actual_length == nullptr)
+		return EFAULT;
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
+		return EBADF;
+	if (naos_native::is_inet_domain(slot.sock_domain)) {
+		na_handle_info_t info{};
+		info.struct_size = sizeof(info);
+		if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK)
+			return EBADF;
+		naos_native::call_result result;
+		if (info.scope == NAOIDL_TCP_STREAM_SCOPE) {
+			naos::system::TcpStream::peer_addr_request req{};
+			int err = naos_native::encoded_native_call(
+			    slot.handle, NAOIDL_TCP_STREAM_METHOD_PEER_ADDR, req,
+			    naos::system::TcpStream::encode_peer_addr_request, result
+			);
+			if (err != 0)
+				return err;
+			naos::system::TcpStream::peer_addr_response resp{};
+			if (!naos::system::TcpStream::decode_peer_addr_response(
+			        result.bytes, result.byte_count, resp
+			    )) {
+				naos_native::destroy_result(result);
+				return EIO;
+			}
+			naos_native::destroy_result(result);
+			naos_native::inet_naos_to_sockaddr(resp.addr, addr_ptr, max_addr_length, actual_length);
+			return 0;
+		}
+		if (info.scope == NAOIDL_UDP_SOCKET_SCOPE) {
+			naos::system::UdpSocket::peer_addr_request req{};
+			int err = naos_native::encoded_native_call(
+			    slot.handle, NAOIDL_UDP_SOCKET_METHOD_PEER_ADDR, req,
+			    naos::system::UdpSocket::encode_peer_addr_request, result
+			);
+			if (err != 0)
+				return err;
+			naos::system::UdpSocket::peer_addr_response resp{};
+			if (!naos::system::UdpSocket::decode_peer_addr_response(
+			        result.bytes, result.byte_count, resp
+			    )) {
+				naos_native::destroy_result(result);
+				return EIO;
+			}
+			naos_native::destroy_result(result);
+			naos_native::inet_naos_to_sockaddr(resp.addr, addr_ptr, max_addr_length, actual_length);
+			return 0;
+		}
+		return ENOTCONN;
+	}
 	return sysdep<Sockname>(fd, addr_ptr, max_addr_length, actual_length);
 }
 
@@ -10898,6 +11931,236 @@ int Sysdeps<Shutdown>::operator()(int fd, int how) {
 		return EBADF;
 	if (how < SHUT_RD || how > SHUT_RDWR)
 		return EINVAL;
+	if (naos_native::is_inet_domain(slot.sock_domain)) {
+		na_handle_info_t info{};
+		info.struct_size = sizeof(info);
+		if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK
+		    || info.scope != NAOIDL_TCP_STREAM_SCOPE)
+			return ENOTCONN;
+		naos::system::TcpStream::shutdown_request req{};
+		req.how = static_cast<uint32_t>(how);
+		naos_native::call_result result;
+		const int err = naos_native::encoded_native_call(
+		    slot.handle, NAOIDL_TCP_STREAM_METHOD_SHUTDOWN, req,
+		    naos::system::TcpStream::encode_shutdown_request, result
+		);
+		naos_native::destroy_result(result);
+		return err;
+	}
+	return 0;
+}
+
+int Sysdeps<GetSockopt>::operator()(
+    int fd, int layer, int number, void *__restrict buffer, socklen_t *__restrict size
+) {
+	if (buffer == nullptr || size == nullptr)
+		return EFAULT;
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
+		return EBADF;
+	if (layer == SOL_SOCKET && number == SO_TYPE) {
+		if (*size < static_cast<socklen_t>(sizeof(int)))
+			return EINVAL;
+		int val = static_cast<int>(slot.aux);
+		memcpy(buffer, &val, sizeof(val));
+		*size = sizeof(val);
+		return 0;
+	}
+	if (layer == SOL_SOCKET && number == SO_ERROR) {
+		if (*size < static_cast<socklen_t>(sizeof(int)))
+			return EINVAL;
+		int val = 0;
+		if (naos_native::is_inet_domain(slot.sock_domain)) {
+			na_handle_info_t info{};
+			info.struct_size = sizeof(info);
+			if (_na_handle_get_info(slot.handle, &info) == NA_STATUS_OK
+			    && info.scope == NAOIDL_TCP_STREAM_SCOPE) {
+				naos::system::TcpStream::get_error_request req{};
+				naos_native::call_result result;
+				if (naos_native::encoded_native_call(
+				        slot.handle, NAOIDL_TCP_STREAM_METHOD_GET_ERROR, req,
+				        naos::system::TcpStream::encode_get_error_request, result
+				    )
+				    == 0) {
+					naos::system::TcpStream::get_error_response resp{};
+					if (naos::system::TcpStream::decode_get_error_response(
+					        result.bytes, result.byte_count, resp
+					    ))
+						val = resp.error_code < 0 ? static_cast<int>(-resp.error_code)
+						                          : static_cast<int>(resp.error_code);
+					naos_native::destroy_result(result);
+				}
+			}
+		}
+		memcpy(buffer, &val, sizeof(val));
+		*size = sizeof(val);
+		return 0;
+	}
+	return ENOPROTOOPT;
+}
+
+int Sysdeps<SetSockopt>::operator()(
+    int fd, int layer, int number, const void *buffer, socklen_t size
+) {
+	if (buffer == nullptr)
+		return EFAULT;
+	const auto slot = naos_native::slot_for_fd(fd);
+	if (slot.handle == NA_HANDLE_INVALID || slot.kind != naos_native::descriptor_kind::socket)
+		return EBADF;
+	if (!naos_native::is_inet_domain(slot.sock_domain))
+		return 0;
+	na_handle_info_t info{};
+	info.struct_size = sizeof(info);
+	if (_na_handle_get_info(slot.handle, &info) != NA_STATUS_OK)
+		return EBADF;
+	const bool is_unmaterialized_stream = slot.aux == SOCK_STREAM
+	    && info.scope != NAOIDL_TCP_LISTENER_SCOPE && info.scope != NAOIDL_TCP_STREAM_SCOPE;
+	uint64_t opt_val = 0;
+	uint32_t opt_id = 0;
+	uint32_t target_scope = 0;
+	if (layer == SOL_SOCKET && number == SO_REUSEADDR) {
+		if (size < static_cast<socklen_t>(sizeof(int)))
+			return EINVAL;
+		int v = 0;
+		memcpy(&v, buffer, sizeof(v));
+		opt_val = v != 0 ? 1 : 0;
+		if (is_unmaterialized_stream) {
+			naos_native::lock_fds();
+			naos_native::fd_slots[fd].sock_pending_opts |= (1u << 0);
+			if (opt_val != 0)
+				naos_native::fd_slots[fd].sock_opt_flags |= (1u << 0);
+			else
+				naos_native::fd_slots[fd].sock_opt_flags &= static_cast<uint8_t>(~(1u << 0));
+			naos_native::unlock_fds();
+			return 0;
+		}
+		if (info.scope == NAOIDL_TCP_LISTENER_SCOPE || info.scope == NAOIDL_UDP_SOCKET_SCOPE) {
+			target_scope = info.scope;
+			opt_id = 1;
+		} else {
+			return 0;
+		}
+	} else if (layer == IPPROTO_IPV6 && number == IPV6_V6ONLY) {
+		if (size < static_cast<socklen_t>(sizeof(int)))
+			return EINVAL;
+		int v = 0;
+		memcpy(&v, buffer, sizeof(v));
+		opt_val = v != 0 ? 1 : 0;
+		if (is_unmaterialized_stream) {
+			naos_native::lock_fds();
+			naos_native::fd_slots[fd].sock_pending_opts |= (1u << 1);
+			if (opt_val != 0)
+				naos_native::fd_slots[fd].sock_opt_flags |= (1u << 1);
+			else
+				naos_native::fd_slots[fd].sock_opt_flags &= static_cast<uint8_t>(~(1u << 1));
+			naos_native::unlock_fds();
+			return 0;
+		}
+		if (info.scope == NAOIDL_TCP_LISTENER_SCOPE) {
+			target_scope = NAOIDL_TCP_LISTENER_SCOPE;
+			opt_id = 2;
+		} else if (info.scope == NAOIDL_UDP_SOCKET_SCOPE) {
+			target_scope = NAOIDL_UDP_SOCKET_SCOPE;
+			opt_id = 4;
+		} else {
+			return 0;
+		}
+	} else if (layer == IPPROTO_TCP && number == TCP_NODELAY) {
+		if (size < static_cast<socklen_t>(sizeof(int)))
+			return EINVAL;
+		int v = 0;
+		memcpy(&v, buffer, sizeof(v));
+		opt_val = v != 0 ? 1 : 0;
+		if (is_unmaterialized_stream) {
+			naos_native::lock_fds();
+			naos_native::fd_slots[fd].sock_pending_opts |= (1u << 2);
+			if (opt_val != 0)
+				naos_native::fd_slots[fd].sock_opt_flags |= (1u << 2);
+			else
+				naos_native::fd_slots[fd].sock_opt_flags &= static_cast<uint8_t>(~(1u << 2));
+			naos_native::unlock_fds();
+			return 0;
+		}
+		if (info.scope == NAOIDL_TCP_STREAM_SCOPE) {
+			target_scope = NAOIDL_TCP_STREAM_SCOPE;
+			opt_id = 1;
+		} else {
+			return 0;
+		}
+	} else if (layer == SOL_SOCKET && (number == SO_RCVTIMEO || number == SO_SNDTIMEO)) {
+		if (size < static_cast<socklen_t>(sizeof(struct timeval)))
+			return EINVAL;
+		struct timeval tv{};
+		memcpy(&tv, buffer, sizeof(tv));
+		opt_val = static_cast<uint64_t>(tv.tv_sec) * 1000ULL + static_cast<uint64_t>(tv.tv_usec) / 1000ULL;
+		if (is_unmaterialized_stream) {
+			naos_native::lock_fds();
+			if (number == SO_RCVTIMEO) {
+				naos_native::fd_slots[fd].sock_pending_opts |= (1u << 3);
+				naos_native::fd_slots[fd].sock_rcvtimeo_ms = opt_val;
+			} else {
+				naos_native::fd_slots[fd].sock_pending_opts |= (1u << 4);
+				naos_native::fd_slots[fd].sock_sndtimeo_ms = opt_val;
+			}
+			naos_native::unlock_fds();
+			return 0;
+		}
+		if (info.scope == NAOIDL_TCP_STREAM_SCOPE) {
+			target_scope = NAOIDL_TCP_STREAM_SCOPE;
+			opt_id = (number == SO_RCVTIMEO) ? 3 : 4;
+		} else if (info.scope == NAOIDL_UDP_SOCKET_SCOPE) {
+			target_scope = NAOIDL_UDP_SOCKET_SCOPE;
+			opt_id = (number == SO_RCVTIMEO) ? 2 : 3;
+		} else {
+			return 0;
+		}
+	} else {
+		return 0;
+	}
+	if (target_scope == NAOIDL_TCP_LISTENER_SCOPE && opt_id != 0) {
+		naos::system::TcpListener::set_option_request req{};
+		req.option_id = opt_id;
+		req.value = opt_val;
+		naos_native::call_result result;
+		const int err = naos_native::encoded_native_call(
+		    slot.handle, NAOIDL_TCP_LISTENER_METHOD_SET_OPTION, req,
+		    naos::system::TcpListener::encode_set_option_request, result
+		);
+		naos_native::destroy_result(result);
+		return err;
+	}
+	if (target_scope == NAOIDL_TCP_STREAM_SCOPE && opt_id != 0) {
+		naos::system::TcpStream::set_option_request req{};
+		req.option_id = opt_id;
+		req.value = opt_val;
+		naos_native::call_result result;
+		const int err = naos_native::encoded_native_call(
+		    slot.handle, NAOIDL_TCP_STREAM_METHOD_SET_OPTION, req,
+		    naos::system::TcpStream::encode_set_option_request, result
+		);
+		naos_native::destroy_result(result);
+		return err;
+	}
+	if (target_scope == NAOIDL_UDP_SOCKET_SCOPE && opt_id != 0) {
+		naos::system::UdpSocket::set_option_request req{};
+		req.option_id = opt_id;
+		req.value = opt_val;
+		naos_native::call_result result;
+		const int err = naos_native::encoded_native_call(
+		    slot.handle, NAOIDL_UDP_SOCKET_METHOD_SET_OPTION, req,
+		    naos::system::UdpSocket::encode_set_option_request, result
+		);
+		naos_native::destroy_result(result);
+		return err;
+	}
+	return 0;
+}
+
+int Sysdeps<InetConfigured>::operator()(bool *ipv4, bool *ipv6) {
+	if (ipv4 != nullptr)
+		*ipv4 = true;
+	if (ipv6 != nullptr)
+		*ipv6 = true;
 	return 0;
 }
 
