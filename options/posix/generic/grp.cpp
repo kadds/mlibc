@@ -1,5 +1,10 @@
 
 #include <grp.h>
+
+extern "C" {
+bool naos_user_dir_lookup_gid(gid_t gid, char *name_buf, size_t name_cap) __attribute__((weak));
+bool naos_user_dir_lookup_group_name(const char *name, gid_t *gid_out) __attribute__((weak));
+}
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,6 +222,18 @@ struct group *getgrent(void) {
 
 struct group *getgrgid(gid_t gid) {
 	static group entry;
+	if (naos_user_dir_lookup_gid) {
+		static char s_name[65];
+		static char s_passwd[] = "x";
+		static char *s_mem[1] = {nullptr};
+		if (!naos_user_dir_lookup_gid(gid, s_name, sizeof(s_name)))
+			return nullptr;
+		entry.gr_name = s_name;
+		entry.gr_passwd = s_passwd;
+		entry.gr_gid = gid;
+		entry.gr_mem = s_mem;
+		return &entry;
+	}
 
 	int err = walk_file(&entry, [&] (group *entry) {
 		return entry->gr_gid == gid;
@@ -251,6 +268,21 @@ int getgrgid_r(gid_t gid, struct group *grp, char *buffer, size_t size, struct g
 
 struct group *getgrnam(const char *name) {
 	static group entry;
+	if (naos_user_dir_lookup_group_name) {
+		static char s_name[65];
+		static char s_passwd[] = "x";
+		static char *s_mem[1] = {nullptr};
+		gid_t gid = 0;
+		if (!name || !naos_user_dir_lookup_group_name(name, &gid))
+			return nullptr;
+		strncpy(s_name, name, sizeof(s_name) - 1);
+		s_name[sizeof(s_name) - 1] = '\0';
+		entry.gr_name = s_name;
+		entry.gr_passwd = s_passwd;
+		entry.gr_gid = gid;
+		entry.gr_mem = s_mem;
+		return &entry;
+	}
 
 	int err = walk_file(&entry, [&] (group *entry) {
 		return !strcmp(entry->gr_name, name);

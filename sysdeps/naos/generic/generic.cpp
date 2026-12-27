@@ -31,6 +31,7 @@
 #include <naos/generated/system/PseudoDevice.hpp>
 #include <naos/generated/system/RtcClock.hpp>
 #include <naos/generated/system/SharedMemoryManager.hpp>
+#include <naos/generated/system/UserDirectory.hpp>
 #include <arpa/inet.h>
 #include <naos/generated/system/NetStack.hpp>
 #include <naos/generated/system/TcpListener.hpp>
@@ -10125,12 +10126,572 @@ Sysdeps<Sigaction>::operator()(int signum, const struct sigaction *act, struct s
 	return 0;
 }
 
-// NaOS currently has one uid/gid namespace and starts every user process as
-// root. Keep these sysdeps explicit so mlibc does not abort in get*id().
-uid_t Sysdeps<GetUid>::operator()() { return 0; }
-uid_t Sysdeps<GetEuid>::operator()() { return 0; }
-gid_t Sysdeps<GetGid>::operator()() { return 0; }
-gid_t Sysdeps<GetEgid>::operator()() { return 0; }
+namespace {
+int query_self_credentials(naos::system::Process::get_credentials_response &out) {
+	na_handle_t process = NA_HANDLE_INVALID;
+	int open_err = open_process_capability(0, process);
+	if (open_err != 0)
+		return open_err;
+	naos::system::Process::get_credentials_request request{};
+	naos_native::call_result result;
+	const int error = naos_native::encoded_native_call(
+	    process,
+	    NA_METHOD_PROCESS_GET_CREDENTIALS,
+	    request,
+	    naos::system::Process::encode_get_credentials_request,
+	    result
+	);
+	_na_handle_close(process);
+	if (error != 0)
+		return error;
+	const bool decoded = result.resource_count == 0
+	                     && naos::system::Process::decode_get_credentials_response(
+	                         result.bytes, result.byte_count, out
+	                     );
+	naos_native::destroy_result(result);
+	return decoded ? 0 : EIO;
+}
+
+int update_self_credentials(const naos::system::Process::set_credentials_request &request) {
+	na_handle_t process = NA_HANDLE_INVALID;
+	int open_err = open_process_capability(0, process);
+	if (open_err != 0)
+		return open_err;
+	naos_native::call_result result;
+	const int error = naos_native::encoded_native_call(
+	    process,
+	    NA_METHOD_PROCESS_SET_CREDENTIALS,
+	    request,
+	    naos::system::Process::encode_set_credentials_request,
+	    result
+	);
+	_na_handle_close(process);
+	if (error != 0)
+		return error;
+	naos::system::Process::set_credentials_response response{};
+	const bool decoded = result.resource_count == 0
+	                     && naos::system::Process::decode_set_credentials_response(
+	                         result.bytes, result.byte_count, response
+	                     );
+	naos_native::destroy_result(result);
+	return decoded ? 0 : EIO;
+}
+} // namespace
+
+uid_t Sysdeps<GetUid>::operator()() {
+	naos::system::Process::get_credentials_response cred{};
+	return query_self_credentials(cred) == 0 ? static_cast<uid_t>(cred.ruid) : 0;
+}
+uid_t Sysdeps<GetEuid>::operator()() {
+	naos::system::Process::get_credentials_response cred{};
+	return query_self_credentials(cred) == 0 ? static_cast<uid_t>(cred.euid) : 0;
+}
+gid_t Sysdeps<GetGid>::operator()() {
+	naos::system::Process::get_credentials_response cred{};
+	return query_self_credentials(cred) == 0 ? static_cast<gid_t>(cred.rgid) : 0;
+}
+gid_t Sysdeps<GetEgid>::operator()() {
+	naos::system::Process::get_credentials_response cred{};
+	return query_self_credentials(cred) == 0 ? static_cast<gid_t>(cred.egid) : 0;
+}
+int Sysdeps<GetResuid>::operator()(uid_t *ruid, uid_t *euid, uid_t *suid) {
+	naos::system::Process::get_credentials_response cred{};
+	int err = query_self_credentials(cred);
+	if (err != 0)
+		return err;
+	if (ruid) *ruid = static_cast<uid_t>(cred.ruid);
+	if (euid) *euid = static_cast<uid_t>(cred.euid);
+	if (suid) *suid = static_cast<uid_t>(cred.suid);
+	return 0;
+}
+int Sysdeps<GetResgid>::operator()(gid_t *rgid, gid_t *egid, gid_t *sgid) {
+	naos::system::Process::get_credentials_response cred{};
+	int err = query_self_credentials(cred);
+	if (err != 0)
+		return err;
+	if (rgid) *rgid = static_cast<gid_t>(cred.rgid);
+	if (egid) *egid = static_cast<gid_t>(cred.egid);
+	if (sgid) *sgid = static_cast<gid_t>(cred.sgid);
+	return 0;
+}
+int Sysdeps<SetUid>::operator()(uid_t uid) {
+	naos::system::Process::get_credentials_response cur{};
+	int err = query_self_credentials(cur);
+	if (err != 0)
+		return err;
+	naos::system::Process::set_credentials_request req{};
+	if (cur.euid == 0) {
+		req.mask = NA_PROCESS_CRED_MASK_RUID | NA_PROCESS_CRED_MASK_EUID | NA_PROCESS_CRED_MASK_SUID;
+		req.ruid = static_cast<uint32_t>(uid);
+		req.euid = static_cast<uint32_t>(uid);
+		req.suid = static_cast<uint32_t>(uid);
+	} else {
+		req.mask = NA_PROCESS_CRED_MASK_EUID;
+		req.euid = static_cast<uint32_t>(uid);
+	}
+	return update_self_credentials(req);
+}
+int Sysdeps<SetEuid>::operator()(uid_t euid) {
+	naos::system::Process::set_credentials_request req{};
+	req.mask = NA_PROCESS_CRED_MASK_EUID;
+	req.euid = static_cast<uint32_t>(euid);
+	return update_self_credentials(req);
+}
+int Sysdeps<SetReuid>::operator()(uid_t ruid, uid_t euid) {
+	naos::system::Process::set_credentials_request req{};
+	if (ruid != static_cast<uid_t>(-1)) {
+		req.mask |= NA_PROCESS_CRED_MASK_RUID;
+		req.ruid = static_cast<uint32_t>(ruid);
+	}
+	if (euid != static_cast<uid_t>(-1)) {
+		req.mask |= NA_PROCESS_CRED_MASK_EUID;
+		req.euid = static_cast<uint32_t>(euid);
+	}
+	return update_self_credentials(req);
+}
+int Sysdeps<SetResuid>::operator()(uid_t ruid, uid_t euid, uid_t suid) {
+	naos::system::Process::set_credentials_request req{};
+	if (ruid != static_cast<uid_t>(-1)) {
+		req.mask |= NA_PROCESS_CRED_MASK_RUID;
+		req.ruid = static_cast<uint32_t>(ruid);
+	}
+	if (euid != static_cast<uid_t>(-1)) {
+		req.mask |= NA_PROCESS_CRED_MASK_EUID;
+		req.euid = static_cast<uint32_t>(euid);
+	}
+	if (suid != static_cast<uid_t>(-1)) {
+		req.mask |= NA_PROCESS_CRED_MASK_SUID;
+		req.suid = static_cast<uint32_t>(suid);
+	}
+	return update_self_credentials(req);
+}
+int Sysdeps<SetGid>::operator()(gid_t gid) {
+	naos::system::Process::get_credentials_response cur{};
+	int err = query_self_credentials(cur);
+	if (err != 0)
+		return err;
+	naos::system::Process::set_credentials_request req{};
+	if (cur.euid == 0) {
+		req.mask = NA_PROCESS_CRED_MASK_RGID | NA_PROCESS_CRED_MASK_EGID | NA_PROCESS_CRED_MASK_SGID;
+		req.rgid = static_cast<uint32_t>(gid);
+		req.egid = static_cast<uint32_t>(gid);
+		req.sgid = static_cast<uint32_t>(gid);
+	} else {
+		req.mask = NA_PROCESS_CRED_MASK_EGID;
+		req.egid = static_cast<uint32_t>(gid);
+	}
+	return update_self_credentials(req);
+}
+int Sysdeps<SetEgid>::operator()(gid_t egid) {
+	naos::system::Process::set_credentials_request req{};
+	req.mask = NA_PROCESS_CRED_MASK_EGID;
+	req.egid = static_cast<uint32_t>(egid);
+	return update_self_credentials(req);
+}
+int Sysdeps<SetRegid>::operator()(gid_t rgid, gid_t egid) {
+	naos::system::Process::set_credentials_request req{};
+	if (rgid != static_cast<gid_t>(-1)) {
+		req.mask |= NA_PROCESS_CRED_MASK_RGID;
+		req.rgid = static_cast<uint32_t>(rgid);
+	}
+	if (egid != static_cast<gid_t>(-1)) {
+		req.mask |= NA_PROCESS_CRED_MASK_EGID;
+		req.egid = static_cast<uint32_t>(egid);
+	}
+	return update_self_credentials(req);
+}
+int Sysdeps<SetResgid>::operator()(gid_t rgid, gid_t egid, gid_t sgid) {
+	naos::system::Process::set_credentials_request req{};
+	if (rgid != static_cast<gid_t>(-1)) {
+		req.mask |= NA_PROCESS_CRED_MASK_RGID;
+		req.rgid = static_cast<uint32_t>(rgid);
+	}
+	if (egid != static_cast<gid_t>(-1)) {
+		req.mask |= NA_PROCESS_CRED_MASK_EGID;
+		req.egid = static_cast<uint32_t>(egid);
+	}
+	if (sgid != static_cast<gid_t>(-1)) {
+		req.mask |= NA_PROCESS_CRED_MASK_SGID;
+		req.sgid = static_cast<uint32_t>(sgid);
+	}
+	return update_self_credentials(req);
+}
+int Sysdeps<GetGroups>::operator()(size_t size, gid_t *list, int *ret) {
+	naos::system::Process::get_credentials_response cred{};
+	int err = query_self_credentials(cred);
+	if (err != 0)
+		return err;
+	if (size == 0) {
+		*ret = static_cast<int>(cred.groups.count);
+		return 0;
+	}
+	if (size < cred.groups.count)
+		return EINVAL;
+	for (uint32_t i = 0; i < cred.groups.count; ++i)
+		list[i] = static_cast<gid_t>(cred.groups.data[i]);
+	*ret = static_cast<int>(cred.groups.count);
+	return 0;
+}
+int Sysdeps<SetGroups>::operator()(size_t size, const gid_t *list) {
+	if (size > NA_PROCESS_MAX_GROUPS)
+		return EINVAL;
+	naos::system::Process::set_credentials_request req{};
+	req.mask = NA_PROCESS_CRED_MASK_GROUPS;
+	for (size_t i = 0; i < size; ++i)
+		req.groups_storage[i] = static_cast<uint32_t>(list[i]);
+	req.groups.data = req.groups_storage.data();
+	req.groups.count = static_cast<uint32_t>(size);
+	return update_self_credentials(req);
+}
+
+namespace {
+std::atomic<mode_t> g_process_umask{0022};
+
+int directory_set_metadata_at(
+    int dirfd, const char *pathname, int flags, const naos::system::Directory::MetadataUpdate &update
+) {
+	if (pathname == nullptr)
+		return EFAULT;
+	const size_t length = strlen(pathname);
+	if (length >= 4095)
+		return ENAMETOOLONG;
+	const na_handle_t directory =
+	    dirfd == AT_FDCWD ? naos_native::current_directory() : naos_native::directory_for_fd(dirfd);
+	if (directory == NA_HANDLE_INVALID)
+		return EBADF;
+	naos::system::Directory::set_metadata_request request{};
+	request.flags = (flags & AT_SYMLINK_NOFOLLOW) != 0 ? NA_DIRECTORY_LOOKUP_FLAG_NOFOLLOW : 0;
+	request.update = update;
+	request.path_size = length;
+	request.path = {reinterpret_cast<const uint8_t *>(pathname), static_cast<uint32_t>(length)};
+	naos_native::call_result result;
+	const int error = naos_native::encoded_native_call(
+	    directory,
+	    NA_METHOD_DIRECTORY_SET_METADATA,
+	    request,
+	    naos::system::Directory::encode_set_metadata_request,
+	    result
+	);
+	naos_native::destroy_result(result);
+	return error;
+}
+} // namespace
+
+int Sysdeps<Umask>::operator()(mode_t mode, mode_t *old) {
+	mode_t prev = g_process_umask.exchange(mode & 0777, std::memory_order_acq_rel);
+	if (old != nullptr)
+		*old = prev;
+	return 0;
+}
+
+int Sysdeps<Chmod>::operator()(const char *pathname, mode_t mode) {
+	naos::system::Directory::MetadataUpdate update{};
+	update.mask = 1;
+	update.mode = static_cast<uint32_t>(mode & 07777);
+	return directory_set_metadata_at(AT_FDCWD, pathname, 0, update);
+}
+
+int Sysdeps<Fchmodat>::operator()(int dirfd, const char *pathname, mode_t mode, int flags) {
+	naos::system::Directory::MetadataUpdate update{};
+	update.mask = 1;
+	update.mode = static_cast<uint32_t>(mode & 07777);
+	return directory_set_metadata_at(dirfd, pathname, flags, update);
+}
+int Sysdeps<Fchmod>::operator()(int fd, mode_t mode) {
+	const auto target = naos_native::handle_for_fd(fd);
+	if (target == NA_HANDLE_INVALID)
+		return EBADF;
+	naos::system::File::set_metadata_request request{};
+	request.update.mask = 1;
+	request.update.mode = static_cast<uint32_t>(mode & 07777);
+	naos_native::call_result result;
+	const int error = naos_native::encoded_native_call(
+	    target,
+	    NA_METHOD_FILE_SET_METADATA,
+	    request,
+	    naos::system::File::encode_set_metadata_request,
+	    result
+	);
+	naos_native::destroy_result(result);
+	return error;
+}
+
+int Sysdeps<Fchownat>::operator()(
+    int dirfd, const char *pathname, uid_t owner, gid_t group, int flags
+) {
+	if ((flags & AT_EMPTY_PATH) != 0 && pathname != nullptr && pathname[0] == '\0') {
+		const auto target = naos_native::handle_for_fd(dirfd);
+		if (target == NA_HANDLE_INVALID)
+			return EBADF;
+		naos::system::File::set_metadata_request request{};
+		if (owner != static_cast<uid_t>(-1)) {
+			request.update.mask |= 8;
+			request.update.uid = static_cast<uint32_t>(owner);
+		}
+		if (group != static_cast<gid_t>(-1)) {
+			request.update.mask |= 16;
+			request.update.gid = static_cast<uint32_t>(group);
+		}
+		naos_native::call_result result;
+		const int error = naos_native::encoded_native_call(
+		    target,
+		    NA_METHOD_FILE_SET_METADATA,
+		    request,
+		    naos::system::File::encode_set_metadata_request,
+		    result
+		);
+		naos_native::destroy_result(result);
+		return error;
+	}
+	naos::system::Directory::MetadataUpdate update{};
+	if (owner != static_cast<uid_t>(-1)) {
+		update.mask |= 8;
+		update.uid = static_cast<uint32_t>(owner);
+	}
+	if (group != static_cast<gid_t>(-1)) {
+		update.mask |= 16;
+		update.gid = static_cast<uint32_t>(group);
+	}
+	return directory_set_metadata_at(dirfd, pathname, flags, update);
+}
+
+extern "C" bool naos_user_dir_lookup_uid(
+    uid_t uid,
+    char *name_buf,
+    size_t name_cap,
+    gid_t *gid_out,
+    char *home_buf,
+    size_t home_cap,
+    char *shell_buf,
+    size_t shell_cap
+) {
+	auto fill = [&](const char *n, gid_t g, const char *h, const char *s) {
+		if (name_buf && name_cap) {
+			strncpy(name_buf, n, name_cap - 1);
+			name_buf[name_cap - 1] = '\0';
+		}
+		if (gid_out)
+			*gid_out = g;
+		if (home_buf && home_cap) {
+			strncpy(home_buf, h, home_cap - 1);
+			home_buf[home_cap - 1] = '\0';
+		}
+		if (shell_buf && shell_cap) {
+			strncpy(shell_buf, s, shell_cap - 1);
+			shell_buf[shell_cap - 1] = '\0';
+		}
+	};
+	na_handle_t client = NA_HANDLE_INVALID;
+	if (naos_service_connect(
+	        "naos://system/user-dir",
+	        &naos::system::UserDirectory::protocol_uuid,
+	        NA_PROTOCOL_RIGHT_INVOKE,
+	        &client
+	    )
+	    == 0) {
+		naos::system::UserDirectory::lookup_user_by_uid_request req{};
+		req.uid = static_cast<uint32_t>(uid);
+		naos_native::call_result result;
+		const int err = naos_native::encoded_native_call(
+		    client,
+		    NA_METHOD_USER_DIRECTORY_LOOKUP_USER_BY_UID,
+		    req,
+		    naos::system::UserDirectory::encode_lookup_user_by_uid_request,
+		    result
+		);
+		_na_handle_close(client);
+		if (err == 0) {
+			naos::system::UserDirectory::lookup_user_by_uid_response resp{};
+			const bool ok = naos::system::UserDirectory::decode_lookup_user_by_uid_response(
+			    result.bytes, result.byte_count, resp
+			);
+			naos_native::destroy_result(result);
+			if (ok) {
+				char nb[65]{}, hb[257]{}, sb[257]{};
+				size_t nl = resp.user.name_len < 64 ? resp.user.name_len : 64;
+				size_t hl = resp.user.home_len < 256 ? resp.user.home_len : 256;
+				size_t sl = resp.user.shell_len < 256 ? resp.user.shell_len : 256;
+				memcpy(nb, resp.user.name.data(), nl);
+				memcpy(hb, resp.user.home.data(), hl);
+				memcpy(sb, resp.user.shell.data(), sl);
+				fill(nb, static_cast<gid_t>(resp.user.primary_gid), hb, sb);
+				return true;
+			}
+		} else {
+			naos_native::destroy_result(result);
+		}
+	}
+	if (uid == 0) {
+		fill("root", 0, "/root", "/bin/sh");
+		return true;
+	}
+	return false;
+}
+
+extern "C" bool naos_user_dir_lookup_name(
+    const char *name,
+    uid_t *uid_out,
+    gid_t *gid_out,
+    char *home_buf,
+    size_t home_cap,
+    char *shell_buf,
+    size_t shell_cap
+) {
+	if (!name || !name[0])
+		return false;
+	na_handle_t client = NA_HANDLE_INVALID;
+	if (naos_service_connect(
+	        "naos://system/user-dir",
+	        &naos::system::UserDirectory::protocol_uuid,
+	        NA_PROTOCOL_RIGHT_INVOKE,
+	        &client
+	    )
+	    == 0) {
+		naos::system::UserDirectory::lookup_user_by_name_request req{};
+		size_t len = strlen(name);
+		if (len > 64)
+			len = 64;
+		req.name_len = static_cast<uint32_t>(len);
+		memcpy(req.name.data(), name, len);
+		naos_native::call_result result;
+		const int err = naos_native::encoded_native_call(
+		    client,
+		    NA_METHOD_USER_DIRECTORY_LOOKUP_USER_BY_NAME,
+		    req,
+		    naos::system::UserDirectory::encode_lookup_user_by_name_request,
+		    result
+		);
+		_na_handle_close(client);
+		if (err == 0) {
+			naos::system::UserDirectory::lookup_user_by_name_response resp{};
+			const bool ok = naos::system::UserDirectory::decode_lookup_user_by_name_response(
+			    result.bytes, result.byte_count, resp
+			);
+			naos_native::destroy_result(result);
+			if (ok) {
+				if (uid_out)
+					*uid_out = static_cast<uid_t>(resp.user.uid);
+				if (gid_out)
+					*gid_out = static_cast<gid_t>(resp.user.primary_gid);
+				if (home_buf && home_cap) {
+					size_t hl = resp.user.home_len < home_cap - 1 ? resp.user.home_len : home_cap - 1;
+					memcpy(home_buf, resp.user.home.data(), hl);
+					home_buf[hl] = '\0';
+				}
+				if (shell_buf && shell_cap) {
+					size_t sl = resp.user.shell_len < shell_cap - 1 ? resp.user.shell_len : shell_cap - 1;
+					memcpy(shell_buf, resp.user.shell.data(), sl);
+					shell_buf[sl] = '\0';
+				}
+				return true;
+			}
+		} else {
+			naos_native::destroy_result(result);
+		}
+	}
+	if (strcmp(name, "root") == 0) {
+		if (uid_out) *uid_out = 0;
+		if (gid_out) *gid_out = 0;
+		if (home_buf && home_cap) { strncpy(home_buf, "/root", home_cap - 1); home_buf[home_cap - 1] = '\0'; }
+		if (shell_buf && shell_cap) { strncpy(shell_buf, "/bin/sh", shell_cap - 1); shell_buf[shell_cap - 1] = '\0'; }
+		return true;
+	}
+	return false;
+}
+
+extern "C" bool naos_user_dir_lookup_gid(gid_t gid, char *name_buf, size_t name_cap) {
+	na_handle_t client = NA_HANDLE_INVALID;
+	if (naos_service_connect(
+	        "naos://system/user-dir",
+	        &naos::system::UserDirectory::protocol_uuid,
+	        NA_PROTOCOL_RIGHT_INVOKE,
+	        &client
+	    )
+	    == 0) {
+		naos::system::UserDirectory::lookup_group_by_gid_request req{};
+		req.gid = static_cast<uint32_t>(gid);
+		naos_native::call_result result;
+		const int err = naos_native::encoded_native_call(
+		    client,
+		    NA_METHOD_USER_DIRECTORY_LOOKUP_GROUP_BY_GID,
+		    req,
+		    naos::system::UserDirectory::encode_lookup_group_by_gid_request,
+		    result
+		);
+		_na_handle_close(client);
+		if (err == 0) {
+			naos::system::UserDirectory::lookup_group_by_gid_response resp{};
+			const bool ok = naos::system::UserDirectory::decode_lookup_group_by_gid_response(
+			    result.bytes, result.byte_count, resp
+			);
+			naos_native::destroy_result(result);
+			if (ok) {
+				if (name_buf && name_cap) {
+					size_t nl = resp.group.name_len < name_cap - 1 ? resp.group.name_len : name_cap - 1;
+					memcpy(name_buf, resp.group.name.data(), nl);
+					name_buf[nl] = '\0';
+				}
+				return true;
+			}
+		} else {
+			naos_native::destroy_result(result);
+		}
+	}
+	if (gid == 0 && name_buf && name_cap) {
+		strncpy(name_buf, "root", name_cap - 1);
+		name_buf[name_cap - 1] = '\0';
+		return true;
+	}
+	return false;
+}
+
+extern "C" bool naos_user_dir_lookup_group_name(const char *name, gid_t *gid_out) {
+	if (!name || !name[0])
+		return false;
+	na_handle_t client = NA_HANDLE_INVALID;
+	if (naos_service_connect(
+	        "naos://system/user-dir",
+	        &naos::system::UserDirectory::protocol_uuid,
+	        NA_PROTOCOL_RIGHT_INVOKE,
+	        &client
+	    )
+	    == 0) {
+		naos::system::UserDirectory::lookup_group_by_name_request req{};
+		size_t len = strlen(name);
+		if (len > 64)
+			len = 64;
+		req.name_len = static_cast<uint32_t>(len);
+		memcpy(req.name.data(), name, len);
+		naos_native::call_result result;
+		const int err = naos_native::encoded_native_call(
+		    client,
+		    NA_METHOD_USER_DIRECTORY_LOOKUP_GROUP_BY_NAME,
+		    req,
+		    naos::system::UserDirectory::encode_lookup_group_by_name_request,
+		    result
+		);
+		_na_handle_close(client);
+		if (err == 0) {
+			naos::system::UserDirectory::lookup_group_by_name_response resp{};
+			const bool ok = naos::system::UserDirectory::decode_lookup_group_by_name_response(
+			    result.bytes, result.byte_count, resp
+			);
+			naos_native::destroy_result(result);
+			if (ok) {
+				if (gid_out)
+					*gid_out = static_cast<gid_t>(resp.group.gid);
+				return true;
+			}
+		} else {
+			naos_native::destroy_result(result);
+		}
+	}
+	if (strcmp(name, "root") == 0) {
+		if (gid_out) *gid_out = 0;
+		return true;
+	}
+	return false;
+}
 pid_t Sysdeps<GetPpid>::operator()() {
 	na_handle_t process = NA_HANDLE_INVALID;
 	if (open_process_capability(0, process) != 0)

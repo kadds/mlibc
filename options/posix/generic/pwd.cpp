@@ -1,6 +1,15 @@
 
 #include <errno.h>
 #include <pwd.h>
+
+extern "C" {
+bool naos_user_dir_lookup_uid(
+    uid_t uid, char *name_buf, size_t name_cap, gid_t *gid_out,
+    char *home_buf, size_t home_cap, char *shell_buf, size_t shell_cap) __attribute__((weak));
+bool naos_user_dir_lookup_name(
+    const char *name, uid_t *uid_out, gid_t *gid_out,
+    char *home_buf, size_t home_cap, char *shell_buf, size_t shell_cap) __attribute__((weak));
+}
 #include <stdio.h>
 #include <stdlib.h>
 #include <bits/ensure.h>
@@ -143,6 +152,25 @@ struct passwd *getpwent(void) {
 
 struct passwd *getpwnam(const char *name) {
 	static passwd entry;
+	if (naos_user_dir_lookup_name) {
+		static char s_name[65], s_home[257], s_shell[257];
+		static char s_passwd[] = "x";
+		static char s_gecos[] = "";
+		uid_t uid = 0;
+		gid_t gid = 0;
+		if (!name || !naos_user_dir_lookup_name(name, &uid, &gid, s_home, sizeof(s_home), s_shell, sizeof(s_shell)))
+			return nullptr;
+		strncpy(s_name, name, sizeof(s_name) - 1);
+		s_name[sizeof(s_name) - 1] = '\0';
+		entry.pw_name = s_name;
+		entry.pw_passwd = s_passwd;
+		entry.pw_uid = uid;
+		entry.pw_gid = gid;
+		entry.pw_gecos = s_gecos;
+		entry.pw_dir = s_home;
+		entry.pw_shell = s_shell;
+		return &entry;
+	}
 	auto file = fopen("/etc/passwd", "r");
 	if(!file)
 		return nullptr;
@@ -204,6 +232,22 @@ int getpwnam_r(const char *name, struct passwd *pwd, char *buffer, size_t size, 
 
 struct passwd *getpwuid(uid_t uid) {
 	static passwd entry;
+	if (naos_user_dir_lookup_uid) {
+		static char s_name[65], s_home[257], s_shell[257];
+		static char s_passwd[] = "x";
+		static char s_gecos[] = "";
+		gid_t gid = 0;
+		if (!naos_user_dir_lookup_uid(uid, s_name, sizeof(s_name), &gid, s_home, sizeof(s_home), s_shell, sizeof(s_shell)))
+			return nullptr;
+		entry.pw_name = s_name;
+		entry.pw_passwd = s_passwd;
+		entry.pw_uid = uid;
+		entry.pw_gid = gid;
+		entry.pw_gecos = s_gecos;
+		entry.pw_dir = s_home;
+		entry.pw_shell = s_shell;
+		return &entry;
+	}
 	auto file = fopen("/etc/passwd", "r");
 	if(!file)
 		return nullptr;
