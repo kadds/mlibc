@@ -34,7 +34,12 @@ naos_idl_sources = [
 	naos_idl_source_dir / 'system_status.naidl',
 	naos_idl_source_dir / 'service_directory.naidl',
 	naos_idl_source_dir / 'stream.naidl',
-	naos_idl_source_dir / 'input_event_source.naidl',
+	naos_idl_source_dir / 'input_device.naidl',
+	naos_idl_source_dir / 'input_seat.naidl',
+	naos_idl_source_dir / 'input_session.naidl',
+	naos_idl_source_dir / 'input_admin.naidl',
+	naos_idl_source_dir / 'framebuffer.naidl',
+	naos_idl_source_dir / 'virtio_device_access.naidl',
 	naos_idl_source_dir / 'terminal_driver_control.naidl',
 	naos_idl_source_dir / 'terminal_driver_factory.naidl',
 	naos_idl_source_dir / 'terminal_job_control.naidl',
@@ -46,6 +51,7 @@ naos_idl_sources = [
 naos_idl_fragments = [
 	naos_idl_source_dir / 'fragments/memory_status.naidl',
 	naos_idl_source_dir / 'fragments/stat.naidl',
+	naos_idl_source_dir / 'fragments/input_types.naidl',
 ]
 naos_idl_templates = [
 	naos_idl_template_dir / 'client.hpp.htt',

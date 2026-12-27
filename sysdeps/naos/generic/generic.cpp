@@ -1682,10 +1682,6 @@ extern "C" int naos_resolve_terminal_driver_factory(na_handle_t *handle) {
 	return naos_service_resolve(NAOS_SERVICE_TERMINAL_DRIVER_FACTORY, handle);
 }
 
-extern "C" int naos_resolve_input_event_source(na_handle_t *handle) {
-	return naos_service_resolve(NAOS_SERVICE_INPUT_EVENT_SOURCE, handle);
-}
-
 bool valid_fd(int fd) {
 	return fd >= 0 && fd < max_fds && fd_slots[fd].handle != NA_HANDLE_INVALID;
 }
