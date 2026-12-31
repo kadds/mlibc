@@ -155,6 +155,9 @@ SYS_CALL(60, _na_timerfd_read)
 SYS_CALL(61, _na_signalfd_create)
 SYS_CALL(62, _na_signalfd_read)
 SYS_CALL(63, _na_memory_resize)
+SYS_CALL(66, _na_invoke_call)
+SYS_CALL(67, _na_client_take_completed)
+SYS_CALL(68, _na_client_cancel_token)
 
 #define OPEN_MODE_READ 1
 #define OPEN_MODE_WRITE 2
@@ -425,6 +428,10 @@ struct bulk_region {
 	na_handle_t handle = NA_HANDLE_INVALID;
 	uint8_t *address = nullptr;
 	uint64_t size = 0;
+	na_handle_t registered_file = NA_HANDLE_INVALID;
+	uint32_t registered_id = 0;
+	uint64_t registered_size = 0;
+	bool registered_unsupported = false;
 };
 
 thread_local bulk_region thread_bulk_region;
@@ -531,7 +538,8 @@ int prepare_bulk_region(uint64_t length, na_resource_disposition_t &disposition,
 			return status_errno(create_status);
 		na_memory_map_frame_t frame{};
 		frame.struct_size = sizeof(frame);
-		frame.flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_SHARED;
+		frame.flags = NA_MEMORY_MAP_READ | NA_MEMORY_MAP_WRITE | NA_MEMORY_MAP_SHARED
+		              | NA_MEMORY_MAP_POPULATE;
 		frame.object = fresh;
 		frame.length = next;
 		const auto map_status = _na_memory_map(&frame);
@@ -550,6 +558,10 @@ int prepare_bulk_region(uint64_t length, na_resource_disposition_t &disposition,
 		thread_bulk_region.handle = fresh;
 		thread_bulk_region.address = reinterpret_cast<uint8_t *>(frame.address);
 		thread_bulk_region.size = next;
+		thread_bulk_region.registered_file = NA_HANDLE_INVALID;
+		thread_bulk_region.registered_id = 0;
+		thread_bulk_region.registered_size = 0;
+		thread_bulk_region.registered_unsupported = false;
 	}
 	if (prepared_bulk_view != NA_HANDLE_INVALID) {
 		(void)_na_handle_close(prepared_bulk_view);
@@ -4766,6 +4778,102 @@ int native_call_with_resources(
 	if (const int scratch_error = ensure_result_scratch(); scratch_error != 0)
 		return scratch_error;
 
+	if (deadline == nullptr) {
+		na_invoke_call_frame_t call_frame{};
+		call_frame.struct_size = sizeof(call_frame);
+		call_frame.flags = NA_INVOKE_CALL_FLAG_MATERIALIZE_ON_SMALL;
+		call_frame.method_id = method;
+		call_frame.request_bytes_ptr = reinterpret_cast<uint64_t>(request);
+		call_frame.request_bytes_len = request_bytes;
+		call_frame.request_resources_ptr = reinterpret_cast<uint64_t>(dispositions);
+		call_frame.request_resource_count = disposition_count;
+		call_frame.response_bytes_ptr = reinterpret_cast<uint64_t>(result_scratch);
+		call_frame.response_byte_capacity = result_scratch_capacity;
+		call_frame.response_resources_ptr = reinterpret_cast<uint64_t>(result.resources);
+		call_frame.response_resource_capacity = resource_capacity;
+
+		auto status = _na_invoke_call(target, &call_frame);
+		if (prepared_bulk_view != NA_HANDLE_INVALID) {
+			(void)_na_handle_close(prepared_bulk_view);
+			prepared_bulk_view = NA_HANDLE_INVALID;
+		}
+		if (status == NA_STATUS_BUFFER_TOO_SMALL
+		    && call_frame.materialized_invocation != NA_HANDLE_INVALID) {
+			na_handle_t invocation = call_frame.materialized_invocation;
+			result.bytes = result_scratch;
+			result.frame.struct_size = sizeof(result.frame);
+			result.frame.bytes = reinterpret_cast<uint64_t>(result_scratch);
+			result.frame.byte_capacity = result_scratch_capacity;
+			result.frame.resources = reinterpret_cast<uint64_t>(result.resources);
+			result.frame.resource_capacity = resource_capacity;
+			result.frame.required_bytes = call_frame.required_bytes;
+			result.frame.required_resources = call_frame.required_resources;
+			int claim_error = 0;
+			for (;;) {
+				if (status == NA_STATUS_BUFFER_TOO_SMALL
+				    && result.frame.required_bytes > result_scratch_capacity) {
+					claim_error = grow_call_buffer(
+					    result_scratch, result_scratch_capacity, result.frame.required_bytes
+					);
+					if (claim_error != 0)
+						break;
+					result.bytes = result_scratch;
+					result.frame.bytes = reinterpret_cast<uint64_t>(result_scratch);
+					result.frame.byte_capacity = result_scratch_capacity;
+				}
+				status = _na_invocation_take_result(invocation, &result.frame);
+				if (status != NA_STATUS_BUFFER_TOO_SMALL
+				    || result.frame.required_bytes <= result_scratch_capacity)
+					break;
+			}
+			(void)_na_handle_close(invocation);
+			if (claim_error != 0) {
+				destroy_result(result);
+				return claim_error;
+			}
+			if (status != NA_STATUS_OK) {
+				destroy_result(result);
+				return status_errno(status);
+			}
+			result.byte_count = result.frame.actual_bytes;
+			result.resource_count = result.frame.actual_resources;
+			const int error = result_errno(result.frame);
+			if (error != 0) {
+				destroy_result(result);
+				return error;
+			}
+			return 0;
+		}
+		if (status != NA_STATUS_OK) {
+			if (call_frame.materialized_invocation != NA_HANDLE_INVALID)
+				(void)_na_handle_close(call_frame.materialized_invocation);
+			destroy_result(result);
+			return status_errno(status);
+		}
+		result.bytes = result_scratch;
+		result.frame.struct_size = sizeof(result.frame);
+		result.frame.method_id = method;
+		result.frame.bytes = reinterpret_cast<uint64_t>(result_scratch);
+		result.frame.byte_capacity = result_scratch_capacity;
+		result.frame.resources = reinterpret_cast<uint64_t>(result.resources);
+		result.frame.resource_capacity = resource_capacity;
+		result.frame.actual_bytes = call_frame.actual_bytes;
+		result.frame.actual_resources = call_frame.actual_resources;
+		result.frame.required_bytes = call_frame.required_bytes;
+		result.frame.required_resources = call_frame.required_resources;
+		result.frame.execution_outcome = call_frame.execution_outcome;
+		result.frame.outcome_reason = call_frame.outcome_reason;
+		result.frame.protocol_error = call_frame.protocol_error;
+		result.byte_count = call_frame.actual_bytes;
+		result.resource_count = call_frame.actual_resources;
+		const int error = result_errno(result.frame);
+		if (error != 0) {
+			destroy_result(result);
+			return error;
+		}
+		return 0;
+	}
+
 	na_submit_frame_t submit{};
 	submit.struct_size = sizeof(submit);
 	submit.method_id = method;
@@ -6733,9 +6841,126 @@ int file_seek_call(na_handle_t file, off_t offset, int whence, off_t *new_offset
 	return 0;
 }
 
+bool ensure_registered_file_region(na_handle_t file, uint64_t length, uint32_t &region_id) {
+	if (length == 0 || length > NA_MEMORY_OBJECT_MAX_BYTES)
+		return false;
+	if (thread_bulk_region.registered_file == file && thread_bulk_region.registered_unsupported)
+		return false;
+	if (thread_bulk_region.handle != NA_HANDLE_INVALID
+	    && thread_bulk_region.registered_file == file && thread_bulk_region.registered_id != 0
+	    && length <= thread_bulk_region.registered_size) {
+		region_id = thread_bulk_region.registered_id;
+		return true;
+	}
+	na_resource_disposition_t disposition{};
+	uint64_t window = 0;
+	// Ensure thread_bulk_region is allocated & large enough, then register the whole region.
+	const uint64_t target_len =
+	    length > thread_bulk_region.size ? length : thread_bulk_region.size;
+	if (prepare_bulk_region(target_len, disposition, window) != 0)
+		return false;
+	// Register the full page-aligned thread_bulk_region.size so subsequent calls up to size hit cache.
+	if (prepared_bulk_view != NA_HANDLE_INVALID) {
+		(void)_na_handle_close(prepared_bulk_view);
+		prepared_bulk_view = NA_HANDLE_INVALID;
+	}
+	disposition = {};
+	disposition.handle = thread_bulk_region.handle;
+	disposition.operation = NA_RESOURCE_DUPLICATE;
+	disposition.scope = NA_SCOPE_MEMORY_OBJECT;
+
+	naos::system::File::register_region_request req{};
+	req.size = thread_bulk_region.size;
+	req.rights = NA_MEMORY_RIGHT_READ | NA_MEMORY_RIGHT_WRITE | NA_MEMORY_RIGHT_MAP;
+	req.buffer.value = 0;
+	call_result result;
+	const int error = encoded_native_call_with_resources(
+	    file,
+	    NA_METHOD_FILE_REGISTER_REGION,
+	    req,
+	    naos::system::File::encode_register_region_request,
+	    &disposition,
+	    1,
+	    result
+	);
+	if (error != 0) {
+		thread_bulk_region.registered_file = file;
+		thread_bulk_region.registered_id = 0;
+		thread_bulk_region.registered_size = 0;
+		thread_bulk_region.registered_unsupported = true;
+		return false;
+	}
+	naos::system::File::register_region_response resp{};
+	const bool ok =
+	    naos::system::File::decode_register_region_response(result.bytes, result.byte_count, resp)
+	    && resp.region_id != 0;
+	destroy_result(result);
+	if (!ok) {
+		thread_bulk_region.registered_file = file;
+		thread_bulk_region.registered_id = 0;
+		thread_bulk_region.registered_size = 0;
+		thread_bulk_region.registered_unsupported = true;
+		return false;
+	}
+	thread_bulk_region.registered_file = file;
+	thread_bulk_region.registered_id = resp.region_id;
+	thread_bulk_region.registered_size = thread_bulk_region.size;
+	thread_bulk_region.registered_unsupported = false;
+	region_id = resp.region_id;
+	return true;
+}
+
 int file_pread_call(na_handle_t file, void *buf, size_t n, off_t offset, ssize_t *bytes_read) {
 	if (file == NA_HANDLE_INVALID)
 		return EBADF;
+	uint32_t region_id = 0;
+	if (n > 0 && ensure_registered_file_region(file, n, region_id)) {
+		naos::system::File::pread_registered_request req{};
+		req.offset = offset;
+		req.size = n;
+		req.region_id = region_id;
+		req.region_offset = 0;
+		req.flags = 0;
+		call_result result;
+		int error = encoded_native_call(
+		    file,
+		    NA_METHOD_FILE_PREAD_REGISTERED,
+		    req,
+		    naos::system::File::encode_pread_registered_request,
+		    result
+		);
+		if (error == ENOENT) {
+			thread_bulk_region.registered_file = NA_HANDLE_INVALID;
+			thread_bulk_region.registered_id = 0;
+			thread_bulk_region.registered_size = 0;
+			if (ensure_registered_file_region(file, n, region_id)) {
+				req.region_id = region_id;
+				error = encoded_native_call(
+				    file,
+				    NA_METHOD_FILE_PREAD_REGISTERED,
+				    req,
+				    naos::system::File::encode_pread_registered_request,
+				    result
+				);
+			}
+		}
+		if (error == 0) {
+			naos::system::File::pread_registered_response response{};
+			if (!naos::system::File::decode_pread_registered_response(
+			        result.bytes, result.byte_count, response
+			    )
+			    || response.count > n) {
+				destroy_result(result);
+				return EIO;
+			}
+			memcpy(buf, thread_bulk_region.address, response.count);
+			*bytes_read = static_cast<ssize_t>(response.count);
+			destroy_result(result);
+			return 0;
+		}
+		if (error != ENOSYS && error != EOPNOTSUPP && error != ENOENT)
+			return error;
+	}
 	naos::system::File::pread_request request{};
 	request.offset = offset;
 	request.size = n;
@@ -6773,6 +6998,55 @@ int file_pwrite_call(
 ) {
 	if (file == NA_HANDLE_INVALID)
 		return EBADF;
+	uint32_t region_id = 0;
+	if (n > 0 && ensure_registered_file_region(file, n, region_id)) {
+		memcpy(thread_bulk_region.address, buf, n);
+		naos::system::File::pwrite_registered_request req{};
+		req.offset = offset;
+		req.size = n;
+		req.region_id = region_id;
+		req.region_offset = 0;
+		req.flags = 0;
+		call_result result;
+		int error = encoded_native_call(
+		    file,
+		    NA_METHOD_FILE_PWRITE_REGISTERED,
+		    req,
+		    naos::system::File::encode_pwrite_registered_request,
+		    result
+		);
+		if (error == ENOENT) {
+			thread_bulk_region.registered_file = NA_HANDLE_INVALID;
+			thread_bulk_region.registered_id = 0;
+			thread_bulk_region.registered_size = 0;
+			if (ensure_registered_file_region(file, n, region_id)) {
+				memcpy(thread_bulk_region.address, buf, n);
+				req.region_id = region_id;
+				error = encoded_native_call(
+				    file,
+				    NA_METHOD_FILE_PWRITE_REGISTERED,
+				    req,
+				    naos::system::File::encode_pwrite_registered_request,
+				    result
+				);
+			}
+		}
+		if (error == 0) {
+			naos::system::File::pwrite_registered_response response{};
+			if (!naos::system::File::decode_pwrite_registered_response(
+			        result.bytes, result.byte_count, response
+			    )
+			    || response.count > n) {
+				destroy_result(result);
+				return EIO;
+			}
+			*bytes_written = static_cast<ssize_t>(response.count);
+			destroy_result(result);
+			return 0;
+		}
+		if (error != ENOSYS && error != EOPNOTSUPP && error != ENOENT)
+			return error;
+	}
 	naos::system::File::pwrite_request request{};
 	request.offset = offset;
 	request.size = n;
