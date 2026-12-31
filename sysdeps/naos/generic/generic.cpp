@@ -362,6 +362,10 @@ struct fd_slot {
 	uint16_t sock_domain = 0;
 	na_handle_t sock_rx_event = NA_HANDLE_INVALID;
 	na_handle_t sock_tx_event = NA_HANDLE_INVALID;
+	bool has_peer_cred = false;
+	uint32_t peer_pid = 0;
+	uint32_t peer_uid = 0;
+	uint32_t peer_gid = 0;
 	// Pending options set before SOCK_STREAM materializes into TcpListener/TcpStream.
 	// bits: 0=SO_REUSEADDR, 1=IPV6_V6ONLY, 2=TCP_NODELAY, 3=SO_RCVTIMEO, 4=SO_SNDTIMEO
 	uint8_t sock_pending_opts = 0;
@@ -12453,6 +12457,10 @@ int Sysdeps<Connect>::operator()(int fd, const struct sockaddr *addr_ptr, sockle
 	if (fd >= 0 && fd < naos_native::max_fds
 	    && naos_native::fd_slots[fd].kind == naos_native::descriptor_kind::socket) {
 		naos_native::fd_slots[fd].handle = peer;
+		naos_native::fd_slots[fd].has_peer_cred = true;
+		naos_native::fd_slots[fd].peer_pid = response.peer_pid;
+		naos_native::fd_slots[fd].peer_uid = response.peer_uid;
+		naos_native::fd_slots[fd].peer_gid = response.peer_gid;
 		naos_native::unlock_fds();
 		if (old_handle != NA_HANDLE_INVALID && old_handle != peer)
 			(void)_na_handle_close(old_handle);
@@ -12581,6 +12589,13 @@ int Sysdeps<Accept>::operator()(
 		_na_handle_close(channel);
 		return EMFILE;
 	}
+	naos_native::lock_fds();
+	naos_native::fd_slots[new_fd].sock_domain = AF_UNIX;
+	naos_native::fd_slots[new_fd].has_peer_cred = true;
+	naos_native::fd_slots[new_fd].peer_pid = response.peer_pid;
+	naos_native::fd_slots[new_fd].peer_uid = response.peer_uid;
+	naos_native::fd_slots[new_fd].peer_gid = response.peer_gid;
+	naos_native::unlock_fds();
 	if (addr_ptr != nullptr && addr_length != nullptr) {
 		const socklen_t capacity = *addr_length;
 		memset(addr_ptr, 0, capacity);
@@ -12795,6 +12810,19 @@ int Sysdeps<GetSockopt>::operator()(
 		int val = static_cast<int>(slot.aux);
 		memcpy(buffer, &val, sizeof(val));
 		*size = sizeof(val);
+		return 0;
+	}
+	if (layer == SOL_SOCKET && number == SO_PEERCRED) {
+		struct ucred cred{};
+		if (*size < static_cast<socklen_t>(sizeof(cred)))
+			return EINVAL;
+		if (!slot.has_peer_cred)
+			return ENOTCONN;
+		cred.pid = static_cast<pid_t>(slot.peer_pid);
+		cred.uid = static_cast<uid_t>(slot.peer_uid);
+		cred.gid = static_cast<gid_t>(slot.peer_gid);
+		memcpy(buffer, &cred, sizeof(cred));
+		*size = sizeof(cred);
 		return 0;
 	}
 	if (layer == SOL_SOCKET && number == SO_ERROR) {
