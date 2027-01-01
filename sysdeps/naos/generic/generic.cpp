@@ -158,6 +158,7 @@ SYS_CALL(63, _na_memory_resize)
 SYS_CALL(66, _na_invoke_call)
 SYS_CALL(67, _na_client_take_completed)
 SYS_CALL(68, _na_client_cancel_token)
+SYS_CALL(69, _na_channel_reply_recv)
 
 #define OPEN_MODE_READ 1
 #define OPEN_MODE_WRITE 2
@@ -7086,6 +7087,55 @@ int file_pwrite_call(
 int file_read_call(na_handle_t file, void *buf, size_t n, ssize_t *bytes_read) {
 	if (file == NA_HANDLE_INVALID)
 		return EBADF;
+	constexpr uint64_t kFileRegisteredUseCursor = 1ULL << 1;
+	uint32_t region_id = 0;
+	if (n > 0 && ensure_registered_file_region(file, n, region_id)) {
+		naos::system::File::pread_registered_request req{};
+		req.offset = 0;
+		req.size = n;
+		req.region_id = region_id;
+		req.region_offset = 0;
+		req.flags = kFileRegisteredUseCursor;
+		call_result result;
+		int error = encoded_native_call(
+		    file,
+		    NA_METHOD_FILE_PREAD_REGISTERED,
+		    req,
+		    naos::system::File::encode_pread_registered_request,
+		    result
+		);
+		if (error == ENOENT) {
+			thread_bulk_region.registered_file = NA_HANDLE_INVALID;
+			thread_bulk_region.registered_id = 0;
+			thread_bulk_region.registered_size = 0;
+			if (ensure_registered_file_region(file, n, region_id)) {
+				req.region_id = region_id;
+				error = encoded_native_call(
+				    file,
+				    NA_METHOD_FILE_PREAD_REGISTERED,
+				    req,
+				    naos::system::File::encode_pread_registered_request,
+				    result
+				);
+			}
+		}
+		if (error == 0) {
+			naos::system::File::pread_registered_response response{};
+			if (!naos::system::File::decode_pread_registered_response(
+			        result.bytes, result.byte_count, response
+			    )
+			    || response.count > n) {
+				destroy_result(result);
+				return EIO;
+			}
+			memcpy(buf, thread_bulk_region.address, response.count);
+			*bytes_read = static_cast<ssize_t>(response.count);
+			destroy_result(result);
+			return 0;
+		}
+		if (error != ENOSYS && error != EOPNOTSUPP && error != ENOENT)
+			return error;
+	}
 	naos::system::File::read_request request{};
 	request.size = n;
 	na_resource_disposition_t disposition{};
@@ -7120,6 +7170,56 @@ int
 file_write_call(na_handle_t file, const void *buf, size_t n, int flags, ssize_t *bytes_written) {
 	if (file == NA_HANDLE_INVALID)
 		return EBADF;
+	constexpr uint64_t kFileRegisteredUseCursor = 1ULL << 1;
+	uint32_t region_id = 0;
+	if (n > 0 && ensure_registered_file_region(file, n, region_id)) {
+		memcpy(thread_bulk_region.address, buf, n);
+		naos::system::File::pwrite_registered_request req{};
+		req.offset = 0;
+		req.size = n;
+		req.region_id = region_id;
+		req.region_offset = 0;
+		req.flags = kFileRegisteredUseCursor | ((flags & O_NONBLOCK) ? NA_IO_FLAG_NONBLOCK : 0);
+		call_result result;
+		int error = encoded_native_call(
+		    file,
+		    NA_METHOD_FILE_PWRITE_REGISTERED,
+		    req,
+		    naos::system::File::encode_pwrite_registered_request,
+		    result
+		);
+		if (error == ENOENT) {
+			thread_bulk_region.registered_file = NA_HANDLE_INVALID;
+			thread_bulk_region.registered_id = 0;
+			thread_bulk_region.registered_size = 0;
+			if (ensure_registered_file_region(file, n, region_id)) {
+				memcpy(thread_bulk_region.address, buf, n);
+				req.region_id = region_id;
+				error = encoded_native_call(
+				    file,
+				    NA_METHOD_FILE_PWRITE_REGISTERED,
+				    req,
+				    naos::system::File::encode_pwrite_registered_request,
+				    result
+				);
+			}
+		}
+		if (error == 0) {
+			naos::system::File::pwrite_registered_response response{};
+			if (!naos::system::File::decode_pwrite_registered_response(
+			        result.bytes, result.byte_count, response
+			    )
+			    || response.count > n) {
+				destroy_result(result);
+				return EIO;
+			}
+			*bytes_written = static_cast<ssize_t>(response.count);
+			destroy_result(result);
+			return 0;
+		}
+		if (error != ENOSYS && error != EOPNOTSUPP && error != ENOENT)
+			return error;
+	}
 	naos::system::File::write_request request{};
 	request.size = n;
 	if ((flags & O_NONBLOCK) != 0)
